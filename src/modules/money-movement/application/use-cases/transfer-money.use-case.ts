@@ -9,7 +9,8 @@ import {
   AccountNotFoundError, 
   AccountClosedError, 
   InsufficientFundsError, 
-  SameSourceDestinationError 
+  SameSourceDestinationError,
+  IdempotencyKeyReusedError,
 } from '../../domain/errors';
 
 export interface TransferMoneyCommand {
@@ -61,6 +62,17 @@ export class TransferMoneyUseCase {
       );
 
       if (existingTransfer) {
+        // A replay must repeat the original request exactly. Reusing a key for
+        // a different payload is a client error, never a silent replay.
+        const samePayload =
+          existingTransfer.destinationAccountId === destSnapshot.id &&
+          Money.fromString(String(existingTransfer.amount)).equals(
+            Money.fromString(command.amount, { allowZero: false }),
+          ) &&
+          existingTransfer.description === (command.description ?? null);
+        if (!samePayload) {
+          throw new IdempotencyKeyReusedError();
+        }
         return { transfer: existingTransfer, isReplay: true };
       }
 

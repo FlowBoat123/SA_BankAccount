@@ -119,6 +119,36 @@ describe('TransferMoneyUseCase (Unit Tests)', () => {
     expect(fakeUnitOfWork.transactionsDb.size).toBe(2);
   });
 
+  it.each([
+    ['amount', { amount: '50001' }],
+    ['destination', { destinationAccountNumber: 'ACC_NUM_C' }],
+    ['description', { description: 'different' }],
+  ])('rejects the same key with a different %s without writing again', async (_field, change) => {
+    fakeUnitOfWork.accountsDb.set('ACCOUNT_C', {
+      id: 'ACCOUNT_C', userId: 'User_3', accountNumber: 'ACC_NUM_C', currentBalance: '0', status: 'ACTIVE',
+    });
+    await useCase.execute(request);
+
+    await expect(useCase.execute({ ...request, ...change })).rejects.toMatchObject({
+      errorCode: 'IDEMPOTENCY_KEY_REUSED',
+      httpStatus: 409,
+    });
+    expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_A')!.currentBalance).toBe('0');
+    expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_B')!.currentBalance).toBe('50000');
+    expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_C')!.currentBalance).toBe('0');
+    expect(fakeUnitOfWork.transfersDb.size).toBe(1);
+    expect(fakeUnitOfWork.transactionsDb.size).toBe(2);
+  });
+
+  it('treats an omitted description and an explicit null as the same payload', async () => {
+    const original = await useCase.execute(request);
+
+    await expect(useCase.execute({ ...request, description: undefined })).resolves.toEqual({
+      transfer: original.transfer,
+      isReplay: true,
+    });
+  });
+
   it('does not expose a previous transfer to someone who does not own the source', async () => {
     await useCase.execute(request);
     fakeUnitOfWork.accountsDb.get('ACCOUNT_A')!.status = 'CLOSED';
