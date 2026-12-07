@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "@src/infrastructure/prisma";
+import { TransactionBusyError } from "../../domain/errors";
 import {
   AccountSnapshot,
   CreateTransactionEntryInput,
@@ -13,6 +14,25 @@ import {
 
 
 type PrismaTx = Prisma.TransactionClient;
+
+/** One original attempt plus at most one retry. */
+const MAX_ATTEMPTS = 2;
+
+/**
+ * True only for errors where PostgreSQL/Prisma guarantees nothing was committed:
+ * - P2034: write conflict or deadlock, the database aborted the transaction.
+ * - P2028 on an expired interactive transaction: Prisma rolled it back and
+ *   refused to run further queries or the commit.
+ * Other P2028 messages (e.g. failing to start, or "already committed") are
+ * not proof of rollback and are not retried.
+ */
+function isCertainlyAborted(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (error.code === "P2034") return true;
+  if (error.code !== "P2028") return false;
+  const text = `${error.message} ${String(error.meta?.error ?? "")}`;
+  return /expired transaction/i.test(text);
+}
 
 interface RawAccountLockRow {
   id: string;
@@ -28,10 +48,22 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
   async execute<T>(
     work: (ctx: MoneyMovementTransactionContext) => Promise<T>,
   ): Promise<T> {
-    return this.prisma.$transaction(async (tx) => {
-      const ctx = this.buildContext(tx);
-      return work(ctx);
-    });
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.prisma.$transaction(async (tx) => {
+          const ctx = this.buildContext(tx);
+          return work(ctx);
+        });
+      } catch (error) {
+        // Retry only when the error proves this attempt was rolled back. Never
+        // retry constraint, business, connection or commit-ambiguous errors:
+        // the first attempt may have committed and a retry could move money twice.
+        if (!isCertainlyAborted(error)) throw error;
+        if (attempt >= MAX_ATTEMPTS) throw new TransactionBusyError();
+        // Short jitter so the retry does not rejoin the same hot-row queue at once.
+        await new Promise((resolve) => setTimeout(resolve, 10 + Math.random() * 30));
+      }
+    }
   }
 
   private buildContext(tx: PrismaTx): MoneyMovementTransactionContext {
