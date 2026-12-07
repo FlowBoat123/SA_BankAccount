@@ -101,8 +101,11 @@ export class TransferMoneyUseCase {
       }
       const newDestBalance = newDestBalanceMoney.toDecimalString();
 
-      await ctx.accounts.updateBalance(sourceAccount.id, newSourceBalance);
-      await ctx.accounts.updateBalance(destAccount.id, newDestBalance);
+      // Both rows are locked above: write both balances in one statement.
+      await ctx.accounts.updateBalances([
+        { accountId: sourceAccount.id, balance: newSourceBalance },
+        { accountId: destAccount.id, balance: newDestBalance },
+      ]);
 
       const transferRecord = await ctx.transfers.create({
         sourceAccountId: sourceAccount.id,
@@ -113,7 +116,8 @@ export class TransferMoneyUseCase {
         description: command.description ?? null,
       });
 
-      await ctx.transactions.create({
+      // Debit and credit entries are inserted together or not at all.
+      await ctx.transactions.createMany([{
         accountId: sourceAccount.id,
         transferId: transferRecord.id,
         transactionType: 'DEBIT',
@@ -121,9 +125,7 @@ export class TransferMoneyUseCase {
         amount: command.amount,
         balanceAfter: newSourceBalance,
         description: command.description ?? null,
-      });
-
-      await ctx.transactions.create({
+      }, {
         accountId: destAccount.id,
         transferId: transferRecord.id,
         transactionType: 'CREDIT',
@@ -131,7 +133,7 @@ export class TransferMoneyUseCase {
         amount: command.amount,
         balanceAfter: newDestBalance,
         description: command.description ?? null,
-      });
+      }]);
 
       return { transfer: transferRecord, isReplay: false };
     });

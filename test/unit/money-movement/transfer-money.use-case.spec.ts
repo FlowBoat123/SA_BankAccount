@@ -2,6 +2,7 @@ import { describe, beforeEach, it, expect } from '@jest/globals';
 import { FakeUnitOfWork } from '../../helpers/fakes/fake-unit-of-work';
 import { TransferMoneyUseCase } from '@src/modules/money-movement/application/use-cases/transfer-money.use-case';
 import { InsufficientFundsError, AccountNotFoundError, AccountClosedError } from '@src/modules/money-movement/domain/errors';
+import { UnitOfWorkPort } from '@src/modules/money-movement/application/ports/unit-of-work.port';
 
 describe('TransferMoneyUseCase (Unit Tests)', () => {
   let fakeUnitOfWork: FakeUnitOfWork;
@@ -71,6 +72,37 @@ describe('TransferMoneyUseCase (Unit Tests)', () => {
     expect(result2.isReplay).toBe(true);
     expect(result2.transfer.id).toBe(result1.transfer.id);
     expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_A')?.currentBalance).toBe('30000');
+  });
+
+  it('writes both balances in one call and both ledger entries in one call', async () => {
+    const calls: string[] = [];
+    const counting: UnitOfWorkPort = {
+      execute: (work) => fakeUnitOfWork.execute((ctx) => work({
+        ...ctx,
+        accounts: {
+          ...ctx.accounts,
+          updateBalance: (...args) => { calls.push('updateBalance'); return ctx.accounts.updateBalance(...args); },
+          updateBalances: (...args) => { calls.push('updateBalances'); return ctx.accounts.updateBalances(...args); },
+        },
+        transactions: {
+          create: (...args) => { calls.push('create'); return ctx.transactions.create(...args); },
+          createMany: (...args) => { calls.push('createMany'); return ctx.transactions.createMany(...args); },
+        },
+      })),
+    };
+
+    await new TransferMoneyUseCase(counting).execute({
+      sourceAccountId: 'ACCOUNT_A',
+      destinationAccountNumber: 'ACC_NUM_B',
+      amount: '1000',
+      idempotencyKey: 'batched-writes',
+      initiatedByUserId: 'User_1',
+    });
+
+    expect(calls).toEqual(['updateBalances', 'createMany']);
+    const entries = [...fakeUnitOfWork.transactionsDb.values()];
+    expect(entries.map((entry) => [entry.accountId, entry.transactionType, entry.balanceAfter]).sort())
+      .toEqual([['ACCOUNT_A', 'DEBIT', '49000'], ['ACCOUNT_B', 'CREDIT', '1000']]);
   });
 
   const request = {

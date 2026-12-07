@@ -71,10 +71,17 @@ export interface MoneyMovementTransactionContext {
     lockForUpdate(accountId: string): Promise<AccountSnapshot | null>;
     findByAccountNumber(accountNumber: string): Promise<AccountSnapshot | null>;
     updateBalance(accountId: string, newBalance: string): Promise<void>;
+    /**
+     * Writes several balances in one statement. The caller must already hold
+     * the row locks of every account (lockForUpdate). Fails if any is missing.
+     */
+    updateBalances(balances: { accountId: string; balance: string }[]): Promise<void>;
   };
 
   transactions: {
     create(input: CreateTransactionEntryInput): Promise<TransactionEntryRecord>;
+    /** Inserts all entries in one statement; any constraint failure rejects the whole batch. */
+    createMany(inputs: CreateTransactionEntryInput[]): Promise<void>;
   };
 
   transfers: {

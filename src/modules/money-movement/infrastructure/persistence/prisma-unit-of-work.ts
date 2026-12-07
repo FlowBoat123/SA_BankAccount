@@ -119,9 +119,45 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
             data: { currentBalance: newBalance },
           });
         },
+
+        updateBalances: async (
+          balances: { accountId: string; balance: string }[],
+        ): Promise<void> => {
+          if (balances.length === 0) return;
+          // Rows are already locked by lockForUpdate in this transaction, so one
+          // statement replaces one round trip per account without changing isolation.
+          const values = balances.map(({ accountId, balance }) =>
+            Prisma.sql`(${accountId}::text, ${balance}::numeric)`,
+          );
+          const updated = await tx.$executeRaw(Prisma.sql`
+            UPDATE bank_accounts AS a
+            SET current_balance = b.balance, updated_at = CURRENT_TIMESTAMP
+            FROM (VALUES ${Prisma.join(values)}) AS b(id, balance)
+            WHERE a.id = b.id
+          `);
+          if (updated !== balances.length) {
+            throw new Error(`Expected to update ${balances.length} accounts, updated ${updated}`);
+          }
+        },
       },
 
       transactions: {
+        createMany: async (inputs: CreateTransactionEntryInput[]): Promise<void> => {
+          if (inputs.length === 0) return;
+          // No skipDuplicates: a constraint failure must reject the batch and roll back the money.
+          await tx.financialTransaction.createMany({
+            data: inputs.map((input) => ({
+              accountId: input.accountId,
+              transferId: input.transferId ?? null,
+              transactionType: input.transactionType,
+              referenceType: input.referenceType,
+              amount: input.amount,
+              balanceAfter: input.balanceAfter,
+              description: input.description ?? null,
+            })),
+          });
+        },
+
         create: async (
           input: CreateTransactionEntryInput,
         ): Promise<TransactionEntryRecord> => {
