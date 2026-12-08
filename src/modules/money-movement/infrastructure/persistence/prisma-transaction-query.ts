@@ -4,11 +4,14 @@ import { PrismaService } from '@src/infrastructure/prisma';
 import { 
   TransactionQueryPort, 
   TransactionFilter, 
-  PaginatedTransactionsResult 
+  PaginatedTransactionsResult,
+  TransactionFeedFilter,
+  TransactionFeedQueryPort,
+  TransactionFeedResult,
 } from '../../application/ports/transaction-query.port';
 
 @Injectable()
-export class PrismaTransactionQuery implements TransactionQueryPort {
+export class PrismaTransactionQuery implements TransactionQueryPort, TransactionFeedQueryPort {
   constructor(private readonly prisma: PrismaService) {}
 
   async findAccountOwner(accountId: string): Promise<string | null> {
@@ -17,6 +20,57 @@ export class PrismaTransactionQuery implements TransactionQueryPort {
       select: { userId: true },
     });
     return account ? account.userId : null;
+  }
+
+  async findTransactionFeed(filter: TransactionFeedFilter): Promise<TransactionFeedResult> {
+    type FeedRow = {
+      id: string;
+      accountId: string;
+      transferId: string | null;
+      transactionType: string;
+      referenceType: string;
+      amount: string;
+      balanceAfter: string;
+      status: string;
+      description: string | null;
+      createdAt: Date;
+    };
+
+    // Resolve the cursor timestamp inside PostgreSQL, preserving microseconds
+    // that would be lost by converting it to a JavaScript Date before seeking.
+    const rows = await this.prisma.$queryRaw<FeedRow[]>(Prisma.sql`
+      SELECT
+        id,
+        account_id AS "accountId",
+        transfer_id AS "transferId",
+        transaction_type AS "transactionType",
+        reference_type AS "referenceType",
+        amount::text,
+        balance_after::text AS "balanceAfter",
+        status,
+        description,
+        created_at AS "createdAt"
+      FROM financial_transactions
+      WHERE account_id = ${filter.accountId}
+        ${filter.cursor ? Prisma.sql`AND (created_at, id) < (
+          SELECT created_at, id
+          FROM financial_transactions
+          WHERE id = ${filter.cursor} AND account_id = ${filter.accountId}
+        )` : Prisma.empty}
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${filter.limit + 1}
+    `);
+
+    const hasMore = rows.length > filter.limit;
+    const items = rows
+      .slice(0, filter.limit)
+      .map((row) => ({ ...row, createdAt: row.createdAt.toISOString() }));
+
+    return {
+      items,
+      hasMore,
+      nextCursor: hasMore ? items[items.length - 1].id : null,
+    };
   }
 
   async findTransactions(filter: TransactionFilter): Promise<PaginatedTransactionsResult> {
