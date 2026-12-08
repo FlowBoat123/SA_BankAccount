@@ -68,6 +68,11 @@ export interface TransferExecutionResult {
   isReplay: boolean;
 }
 
+export interface TransactionExecutionResult {
+  transaction: TransactionEntryRecord;
+  isReplay: boolean;
+}
+
 export interface MoneyMovementTransactionContext {
   accounts: {
     lockForUpdate(accountId: string): Promise<AccountSnapshot | null>;
