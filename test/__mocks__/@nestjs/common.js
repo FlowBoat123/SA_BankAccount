@@ -16,7 +16,8 @@ const Global      = noopDecorator;
 const Catch       = noopDecorator;
 const SetMetadata = (_key, _val) => noopDecorator();
 const Inject      = noopParamDecorator;
-const createParamDecorator = (_fn) => noopDecorator();
+// createParamDecorator returns a factory: CurrentUser() must return a decorator.
+const createParamDecorator = (_fn) => noopParamDecorator;
 
 const Controller  = (_path) => noopDecorator();
 const Post        = (_path) => noopDecorator();
@@ -92,6 +93,13 @@ class ValidationPipe {
   }
 }
 
+// Controller unit tests only construct this pipe; HTTP tests use the real one.
+class ParseUUIDPipe {
+  constructor(options) {
+    this.options = options;
+  }
+}
+
 // --- Interfaces (types only — không cần runtime value) ---
 // ExecutionContext, CallHandler, NestInterceptor, ExceptionFilter, CanActivate,
 // ValidationPipeOptions, LoggerService — chỉ là TypeScript interface, không có runtime value.
@@ -131,6 +139,7 @@ module.exports = {
   ConsoleLogger,
   HttpException,
   ValidationPipe,
+  ParseUUIDPipe,
 
   // Scope enum (dùng đôi khi)
   Scope: { DEFAULT: 0, REQUEST: 1, TRANSIENT: 2 },
