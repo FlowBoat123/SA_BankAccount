@@ -2,6 +2,7 @@ import {
   UnitOfWorkPort, 
   MoneyMovementTransactionContext, 
   AccountSnapshot,
+  CreateTransactionEntryInput,
   TransferRecord,
   TransactionEntryRecord  
 } from '../../../src/modules/money-movement/application/ports/unit-of-work.port';
@@ -10,6 +11,7 @@ export class FakeUnitOfWork implements UnitOfWorkPort {
     public accountsDb = new Map<string, AccountSnapshot>();
     public transfersDb = new Map<string, TransferRecord>();
     public transactionsDb = new Map<string, TransactionEntryRecord>();
+    private cashKeys = new Map<string, Map<string, string>>();
 
     async execute<T>(
         work: (ctx: MoneyMovementTransactionContext) => Promise<T>
@@ -44,30 +46,17 @@ export class FakeUnitOfWork implements UnitOfWorkPort {
           }
         },
         transactions: {
+          findByAccountAndIdempotencyKey: async (accountId, idempotencyKey) => {
+            const transactionId = this.cashKeys.get(accountId)?.get(idempotencyKey);
+            return transactionId === undefined ? null : this.transactionsDb.get(transactionId) ?? null;
+          },
           createMany: async (inputs) => {
             for (const input of inputs) {
-              const record: TransactionEntryRecord = {
-                ...input,
-                id: 'tx-' + Math.random(),
-                status: 'SUCCESS',
-                createdAt: new Date(),
-                transferId: input.transferId ?? null,
-                description: input.description ?? null,
-              };
-              this.transactionsDb.set(record.id, record);
+              this.createTransactionEntry(input);
             }
           },
           create: async (input) => {
-            const record: TransactionEntryRecord  = { 
-              ...input, 
-              id: 'tx-' + Math.random(), 
-              status: 'SUCCESS', 
-              createdAt: new Date(),
-              transferId: input.transferId ?? null,
-              description: input.description ?? null
-            };
-            this.transactionsDb.set(record.id, record);
-            return record;
+            return this.createTransactionEntry(input);
           }
         },
         transfers: {
@@ -94,5 +83,27 @@ export class FakeUnitOfWork implements UnitOfWorkPort {
       }
 
       return await work(ctx);
+    }
+
+    private createTransactionEntry(input: CreateTransactionEntryInput): TransactionEntryRecord {
+      const { idempotencyKey, ...entry } = input;
+      const record: TransactionEntryRecord = {
+        ...entry,
+        id: 'tx-' + Math.random(),
+        status: 'SUCCESS',
+        createdAt: new Date(),
+        transferId: input.transferId ?? null,
+        description: input.description ?? null,
+      };
+      this.transactionsDb.set(record.id, record);
+      if (idempotencyKey !== undefined) {
+        let keys = this.cashKeys.get(input.accountId);
+        if (!keys) {
+          keys = new Map<string, string>();
+          this.cashKeys.set(input.accountId, keys);
+        }
+        keys.set(idempotencyKey, record.id);
+      }
+      return record;
     }
 }

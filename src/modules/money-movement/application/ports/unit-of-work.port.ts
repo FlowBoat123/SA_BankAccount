@@ -25,6 +25,8 @@ export interface CreateTransactionEntryInput {
   amount: string;
   balanceAfter: string;
   description?: string | null;
+  /** Internal persistence key; never included in TransactionEntryRecord. */
+  idempotencyKey?: string;
 }
 
 export interface TransactionEntryRecord {
@@ -79,6 +81,11 @@ export interface MoneyMovementTransactionContext {
   };
 
   transactions: {
+    /** Account-scoped lookup. The caller must authorize ownership before replay. */
+    findByAccountAndIdempotencyKey(
+      accountId: string,
+      idempotencyKey: string,
+    ): Promise<TransactionEntryRecord | null>;
     create(input: CreateTransactionEntryInput): Promise<TransactionEntryRecord>;
     /** Inserts all entries in one statement; any constraint failure rejects the whole batch. */
     createMany(inputs: CreateTransactionEntryInput[]): Promise<void>;

@@ -85,6 +85,7 @@ describe('TransferMoneyUseCase (Unit Tests)', () => {
           updateBalances: (...args) => { calls.push('updateBalances'); return ctx.accounts.updateBalances(...args); },
         },
         transactions: {
+          ...ctx.transactions,
           create: (...args) => { calls.push('create'); return ctx.transactions.create(...args); },
           createMany: (...args) => { calls.push('createMany'); return ctx.transactions.createMany(...args); },
         },

@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import type { FinancialTransaction } from "@prisma/client";
 import { PrismaService } from "@src/infrastructure/prisma";
 import { TransactionBusyError } from "../../domain/errors";
 import {
@@ -142,6 +143,16 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
       },
 
       transactions: {
+        findByAccountAndIdempotencyKey: async (
+          accountId: string,
+          idempotencyKey: string,
+        ): Promise<TransactionEntryRecord | null> => {
+          const record = await tx.financialTransaction.findUnique({
+            where: { uq_cash_idempotency: { accountId, idempotencyKey } },
+          });
+          return record ? this.toTransactionRecord(record) : null;
+        },
+
         createMany: async (inputs: CreateTransactionEntryInput[]): Promise<void> => {
           if (inputs.length === 0) return;
           // No skipDuplicates: a constraint failure must reject the batch and roll back the money.
@@ -154,6 +165,7 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
               amount: input.amount,
               balanceAfter: input.balanceAfter,
               description: input.description ?? null,
+              idempotencyKey: input.idempotencyKey ?? null,
             })),
           });
         },
@@ -170,9 +182,10 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
               amount: input.amount,
               balanceAfter: input.balanceAfter,
               description: input.description ?? null,
+              idempotencyKey: input.idempotencyKey ?? null,
             },
           });
-          return record as unknown as TransactionEntryRecord;
+          return this.toTransactionRecord(record);
         },
       },
 
@@ -206,6 +219,23 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
           return record as unknown as TransferRecord;
         },
       },
+    };
+  }
+
+  private toTransactionRecord(record: FinancialTransaction): TransactionEntryRecord {
+    // Explicit mapping keeps the persistence key out of application/API results
+    // and preserves integer VND amounts without converting through JS numbers.
+    return {
+      id: record.id,
+      accountId: record.accountId,
+      transferId: record.transferId,
+      transactionType: record.transactionType,
+      referenceType: record.referenceType,
+      amount: record.amount.toString(),
+      balanceAfter: record.balanceAfter.toString(),
+      status: record.status,
+      description: record.description,
+      createdAt: record.createdAt,
     };
   }
 }
