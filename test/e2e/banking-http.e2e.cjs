@@ -231,3 +231,19 @@ test('transfer header validation, insufficient funds and closed destination do n
   assert.equal((await http(`/accounts/${a.id}`, { token: alice.token })).data.currentBalance, '100');
   assert.equal((await http(`/accounts/${a.id}/transactions`, { token: alice.token })).pagination.total, 1);
 });
+
+test('transfer replay: same key and payload returns 200, changed payload returns 409 without another debit', async () => {
+  const a = await open(alice, '100');
+  const b = await open(bob);
+  const body = { sourceAccountId: a.id, destinationAccountNumber: b.accountNumber, amount: '10' };
+  const headers = { 'Idempotency-Key': randomUUID() };
+  const created = await http('/transfers', { method: 'POST', token: alice.token, body, headers, status: 201 });
+  for (const change of [{ amount: '11' }, { description: 'different' }]) {
+    await http('/transfers', { method: 'POST', token: alice.token, body: { ...body, ...change }, headers, status: 409, code: 'IDEMPOTENCY_KEY_REUSED' });
+  }
+  const replay = await http('/transfers', { method: 'POST', token: alice.token, body, headers, status: 200 });
+  assert.equal(replay.data.id, created.data.id);
+  assert.equal(replay.data.amount, '10');
+  assert.equal((await http(`/accounts/${a.id}`, { token: alice.token })).data.currentBalance, '90');
+  assert.equal((await http(`/accounts/${b.id}`, { token: bob.token })).data.currentBalance, '10');
+});

@@ -9,7 +9,8 @@ import {
   AccountNotFoundError, 
   AccountClosedError, 
   InsufficientFundsError, 
-  SameSourceDestinationError 
+  SameSourceDestinationError,
+  IdempotencyKeyReusedError,
 } from '../../domain/errors';
 
 export interface TransferMoneyCommand {
@@ -61,6 +62,17 @@ export class TransferMoneyUseCase {
       );
 
       if (existingTransfer) {
+        // A replay must repeat the original request exactly. Reusing a key for
+        // a different payload is a client error, never a silent replay.
+        const samePayload =
+          existingTransfer.destinationAccountId === destSnapshot.id &&
+          Money.fromString(String(existingTransfer.amount)).equals(
+            Money.fromString(command.amount, { allowZero: false }),
+          ) &&
+          existingTransfer.description === (command.description ?? null);
+        if (!samePayload) {
+          throw new IdempotencyKeyReusedError();
+        }
         return { transfer: existingTransfer, isReplay: true };
       }
 
@@ -89,8 +101,11 @@ export class TransferMoneyUseCase {
       }
       const newDestBalance = newDestBalanceMoney.toDecimalString();
 
-      await ctx.accounts.updateBalance(sourceAccount.id, newSourceBalance);
-      await ctx.accounts.updateBalance(destAccount.id, newDestBalance);
+      // Both rows are locked above: write both balances in one statement.
+      await ctx.accounts.updateBalances([
+        { accountId: sourceAccount.id, balance: newSourceBalance },
+        { accountId: destAccount.id, balance: newDestBalance },
+      ]);
 
       const transferRecord = await ctx.transfers.create({
         sourceAccountId: sourceAccount.id,
@@ -101,7 +116,8 @@ export class TransferMoneyUseCase {
         description: command.description ?? null,
       });
 
-      await ctx.transactions.create({
+      // Debit and credit entries are inserted together or not at all.
+      await ctx.transactions.createMany([{
         accountId: sourceAccount.id,
         transferId: transferRecord.id,
         transactionType: 'DEBIT',
@@ -109,9 +125,7 @@ export class TransferMoneyUseCase {
         amount: command.amount,
         balanceAfter: newSourceBalance,
         description: command.description ?? null,
-      });
-
-      await ctx.transactions.create({
+      }, {
         accountId: destAccount.id,
         transferId: transferRecord.id,
         transactionType: 'CREDIT',
@@ -119,7 +133,7 @@ export class TransferMoneyUseCase {
         amount: command.amount,
         balanceAfter: newDestBalance,
         description: command.description ?? null,
-      });
+      }]);
 
       return { transfer: transferRecord, isReplay: false };
     });

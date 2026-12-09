@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "@src/infrastructure/prisma";
+import { TransactionBusyError } from "../../domain/errors";
 import {
   AccountSnapshot,
   CreateTransactionEntryInput,
@@ -13,6 +14,25 @@ import {
 
 
 type PrismaTx = Prisma.TransactionClient;
+
+/** One original attempt plus at most one retry. */
+const MAX_ATTEMPTS = 2;
+
+/**
+ * True only for errors where PostgreSQL/Prisma guarantees nothing was committed:
+ * - P2034: write conflict or deadlock, the database aborted the transaction.
+ * - P2028 on an expired interactive transaction: Prisma rolled it back and
+ *   refused to run further queries or the commit.
+ * Other P2028 messages (e.g. failing to start, or "already committed") are
+ * not proof of rollback and are not retried.
+ */
+function isCertainlyAborted(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (error.code === "P2034") return true;
+  if (error.code !== "P2028") return false;
+  const text = `${error.message} ${String(error.meta?.error ?? "")}`;
+  return /expired transaction/i.test(text);
+}
 
 interface RawAccountLockRow {
   id: string;
@@ -28,10 +48,22 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
   async execute<T>(
     work: (ctx: MoneyMovementTransactionContext) => Promise<T>,
   ): Promise<T> {
-    return this.prisma.$transaction(async (tx) => {
-      const ctx = this.buildContext(tx);
-      return work(ctx);
-    });
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.prisma.$transaction(async (tx) => {
+          const ctx = this.buildContext(tx);
+          return work(ctx);
+        });
+      } catch (error) {
+        // Retry only when the error proves this attempt was rolled back. Never
+        // retry constraint, business, connection or commit-ambiguous errors:
+        // the first attempt may have committed and a retry could move money twice.
+        if (!isCertainlyAborted(error)) throw error;
+        if (attempt >= MAX_ATTEMPTS) throw new TransactionBusyError();
+        // Short jitter so the retry does not rejoin the same hot-row queue at once.
+        await new Promise((resolve) => setTimeout(resolve, 10 + Math.random() * 30));
+      }
+    }
   }
 
   private buildContext(tx: PrismaTx): MoneyMovementTransactionContext {
@@ -87,9 +119,45 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
             data: { currentBalance: newBalance },
           });
         },
+
+        updateBalances: async (
+          balances: { accountId: string; balance: string }[],
+        ): Promise<void> => {
+          if (balances.length === 0) return;
+          // Rows are already locked by lockForUpdate in this transaction, so one
+          // statement replaces one round trip per account without changing isolation.
+          const values = balances.map(({ accountId, balance }) =>
+            Prisma.sql`(${accountId}::text, ${balance}::numeric)`,
+          );
+          const updated = await tx.$executeRaw(Prisma.sql`
+            UPDATE bank_accounts AS a
+            SET current_balance = b.balance, updated_at = CURRENT_TIMESTAMP
+            FROM (VALUES ${Prisma.join(values)}) AS b(id, balance)
+            WHERE a.id = b.id
+          `);
+          if (updated !== balances.length) {
+            throw new Error(`Expected to update ${balances.length} accounts, updated ${updated}`);
+          }
+        },
       },
 
       transactions: {
+        createMany: async (inputs: CreateTransactionEntryInput[]): Promise<void> => {
+          if (inputs.length === 0) return;
+          // No skipDuplicates: a constraint failure must reject the batch and roll back the money.
+          await tx.financialTransaction.createMany({
+            data: inputs.map((input) => ({
+              accountId: input.accountId,
+              transferId: input.transferId ?? null,
+              transactionType: input.transactionType,
+              referenceType: input.referenceType,
+              amount: input.amount,
+              balanceAfter: input.balanceAfter,
+              description: input.description ?? null,
+            })),
+          });
+        },
+
         create: async (
           input: CreateTransactionEntryInput,
         ): Promise<TransactionEntryRecord> => {

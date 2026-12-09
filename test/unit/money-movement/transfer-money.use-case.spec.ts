@@ -2,6 +2,7 @@ import { describe, beforeEach, it, expect } from '@jest/globals';
 import { FakeUnitOfWork } from '../../helpers/fakes/fake-unit-of-work';
 import { TransferMoneyUseCase } from '@src/modules/money-movement/application/use-cases/transfer-money.use-case';
 import { InsufficientFundsError, AccountNotFoundError, AccountClosedError } from '@src/modules/money-movement/domain/errors';
+import { UnitOfWorkPort } from '@src/modules/money-movement/application/ports/unit-of-work.port';
 
 describe('TransferMoneyUseCase (Unit Tests)', () => {
   let fakeUnitOfWork: FakeUnitOfWork;
@@ -73,6 +74,37 @@ describe('TransferMoneyUseCase (Unit Tests)', () => {
     expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_A')?.currentBalance).toBe('30000');
   });
 
+  it('writes both balances in one call and both ledger entries in one call', async () => {
+    const calls: string[] = [];
+    const counting: UnitOfWorkPort = {
+      execute: (work) => fakeUnitOfWork.execute((ctx) => work({
+        ...ctx,
+        accounts: {
+          ...ctx.accounts,
+          updateBalance: (...args) => { calls.push('updateBalance'); return ctx.accounts.updateBalance(...args); },
+          updateBalances: (...args) => { calls.push('updateBalances'); return ctx.accounts.updateBalances(...args); },
+        },
+        transactions: {
+          create: (...args) => { calls.push('create'); return ctx.transactions.create(...args); },
+          createMany: (...args) => { calls.push('createMany'); return ctx.transactions.createMany(...args); },
+        },
+      })),
+    };
+
+    await new TransferMoneyUseCase(counting).execute({
+      sourceAccountId: 'ACCOUNT_A',
+      destinationAccountNumber: 'ACC_NUM_B',
+      amount: '1000',
+      idempotencyKey: 'batched-writes',
+      initiatedByUserId: 'User_1',
+    });
+
+    expect(calls).toEqual(['updateBalances', 'createMany']);
+    const entries = [...fakeUnitOfWork.transactionsDb.values()];
+    expect(entries.map((entry) => [entry.accountId, entry.transactionType, entry.balanceAfter]).sort())
+      .toEqual([['ACCOUNT_A', 'DEBIT', '49000'], ['ACCOUNT_B', 'CREDIT', '1000']]);
+  });
+
   const request = {
     sourceAccountId: 'ACCOUNT_A',
     destinationAccountNumber: 'ACC_NUM_B',
@@ -117,6 +149,36 @@ describe('TransferMoneyUseCase (Unit Tests)', () => {
     })).rejects.toThrow(AccountClosedError);
     expect(fakeUnitOfWork.transfersDb.size).toBe(1);
     expect(fakeUnitOfWork.transactionsDb.size).toBe(2);
+  });
+
+  it.each([
+    ['amount', { amount: '50001' }],
+    ['destination', { destinationAccountNumber: 'ACC_NUM_C' }],
+    ['description', { description: 'different' }],
+  ])('rejects the same key with a different %s without writing again', async (_field, change) => {
+    fakeUnitOfWork.accountsDb.set('ACCOUNT_C', {
+      id: 'ACCOUNT_C', userId: 'User_3', accountNumber: 'ACC_NUM_C', currentBalance: '0', status: 'ACTIVE',
+    });
+    await useCase.execute(request);
+
+    await expect(useCase.execute({ ...request, ...change })).rejects.toMatchObject({
+      errorCode: 'IDEMPOTENCY_KEY_REUSED',
+      httpStatus: 409,
+    });
+    expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_A')!.currentBalance).toBe('0');
+    expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_B')!.currentBalance).toBe('50000');
+    expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_C')!.currentBalance).toBe('0');
+    expect(fakeUnitOfWork.transfersDb.size).toBe(1);
+    expect(fakeUnitOfWork.transactionsDb.size).toBe(2);
+  });
+
+  it('treats an omitted description and an explicit null as the same payload', async () => {
+    const original = await useCase.execute(request);
+
+    await expect(useCase.execute({ ...request, description: undefined })).resolves.toEqual({
+      transfer: original.transfer,
+      isReplay: true,
+    });
   });
 
   it('does not expose a previous transfer to someone who does not own the source', async () => {

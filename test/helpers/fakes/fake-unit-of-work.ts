@@ -32,9 +32,31 @@ export class FakeUnitOfWork implements UnitOfWorkPort {
             if (acc) {
               acc.currentBalance = newBalance;
             }
+          },
+          updateBalances: async (balances) => {
+            // Same contract as Prisma: all accounts must exist, otherwise nothing changes.
+            if (balances.some(({ accountId }) => !this.accountsDb.has(accountId))) {
+              throw new Error('Account update count mismatch');
+            }
+            for (const { accountId, balance } of balances) {
+              this.accountsDb.get(accountId)!.currentBalance = balance;
+            }
           }
         },
         transactions: {
+          createMany: async (inputs) => {
+            for (const input of inputs) {
+              const record: TransactionEntryRecord = {
+                ...input,
+                id: 'tx-' + Math.random(),
+                status: 'SUCCESS',
+                createdAt: new Date(),
+                transferId: input.transferId ?? null,
+                description: input.description ?? null,
+              };
+              this.transactionsDb.set(record.id, record);
+            }
+          },
           create: async (input) => {
             const record: TransactionEntryRecord  = { 
               ...input, 
