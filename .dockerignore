@@ -10,6 +10,8 @@ coverage
 .kilo
 .codex
 .agents
+.phase2
 docs
+ci-results
 test
 *.log

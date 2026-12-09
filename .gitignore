@@ -5,3 +5,5 @@ coverage/
 .claude/
 dist/
 .kilo/
+.phase2/
+ci-results/
