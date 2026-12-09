@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '@src/infrastructure/prisma';
+import { ValidationError } from '@src/common/domain/errors/common.errors';
 import { 
   TransactionQueryPort, 
   TransactionFilter, 
@@ -23,6 +24,30 @@ export class PrismaTransactionQuery implements TransactionQueryPort, Transaction
   }
 
   async findTransactionFeed(filter: TransactionFeedFilter): Promise<TransactionFeedResult> {
+    if (filter.cursor) {
+      const anchor = await this.prisma.financialTransaction.findFirst({
+        where: {
+          id: filter.cursor,
+          accountId: filter.accountId,
+          ...(filter.type ? { transactionType: filter.type } : {}),
+          ...(filter.from || filter.to
+            ? {
+                createdAt: {
+                  ...(filter.from ? { gte: filter.from } : {}),
+                  ...(filter.to ? { lte: filter.to } : {}),
+                },
+              }
+            : {}),
+        },
+        select: { id: true },
+      });
+      if (!anchor) {
+        throw new ValidationError([
+          { field: 'cursor', reason: 'not_in_filtered_account_history' },
+        ]);
+      }
+    }
+
     type FeedRow = {
       id: string;
       accountId: string;
@@ -52,6 +77,9 @@ export class PrismaTransactionQuery implements TransactionQueryPort, Transaction
         created_at AS "createdAt"
       FROM financial_transactions
       WHERE account_id = ${filter.accountId}
+        ${filter.type ? Prisma.sql`AND transaction_type = ${filter.type}::"TransactionType"` : Prisma.empty}
+        ${filter.from ? Prisma.sql`AND created_at >= ${filter.from}` : Prisma.empty}
+        ${filter.to ? Prisma.sql`AND created_at <= ${filter.to}` : Prisma.empty}
         ${filter.cursor ? Prisma.sql`AND (created_at, id) < (
           SELECT created_at, id
           FROM financial_transactions
