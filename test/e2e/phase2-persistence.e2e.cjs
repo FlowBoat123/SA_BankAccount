@@ -9,6 +9,9 @@ require('dotenv').config({ quiet: true });
 const { before, after, beforeEach, test } = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
+const { mkdir, writeFile } = require('node:fs/promises');
+const { resolve, join } = require('node:path');
 const { Client } = require('pg');
 const { PrismaClient } = require('@prisma/client');
 const { PrismaPg } = require('@prisma/adapter-pg');
@@ -62,9 +65,25 @@ const withContext = (patch, transactionUow = uow) => ({
 });
 
 /** Apply test-local limits while retaining real Prisma transactions and queries. */
-const unitOfWorkWithLimits = (options) => new PrismaUnitOfWork({
+const unitOfWorkWithLimits = (options, telemetry) => new PrismaUnitOfWork({
   $transaction: (work) => prisma.$transaction(work, options),
-});
+}, telemetry);
+
+async function recordTelemetry(name, telemetry, context, details = {}) {
+  const snapshot = telemetry.snapshot();
+  const version = (await db.query('SHOW server_version')).rows[0].server_version;
+  const report = {
+    scenario: name, purpose: 'controlled telemetry verification', capturedAt: new Date().toISOString(),
+    nodeVersion: process.version, postgresVersion: version, details, ...snapshot,
+  };
+  context.diagnostic(JSON.stringify(report));
+  if (process.env.PHASE2_TELEMETRY_OUTPUT) {
+    const directory = resolve(process.env.PHASE2_TELEMETRY_OUTPUT);
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, `${name}.json`), JSON.stringify(report, null, 2) + '\n');
+  }
+  return snapshot;
+}
 
 async function deleteFixtureRows() {
   await db.query('DELETE FROM financial_transactions WHERE account_id = ANY($1::text[])', [ids]);
@@ -773,3 +792,135 @@ test('telemetry: each transfer or replay uses one locking query and a committed 
   assert.equal(await transferCount(), 1);
   assert.equal(await entryCount(), 2);
 });
+
+// Step 06.4: real blocking, rejected work and retry statistics with evidence.
+test('telemetry: a PostgreSQL-blocked transfer records the observed lock wait in one locking query', { timeout: 30000 }, async context => {
+  const holder = new Client({ connectionString: url, connectionTimeoutMillis: 5000 });
+  const telemetry = new MoneyMovementTelemetry();
+  const measured = new TransferMoneyUseCase(unitOfWorkWithLimits({ timeout: 10000, maxWait: 5000 }, telemetry));
+  let open = false, connected = false, outcome;
+  try {
+    await holder.connect(); connected = true;
+    await holder.query('BEGIN'); open = true;
+    await holder.query('SELECT id FROM bank_accounts WHERE id=$1 FOR UPDATE', [ids[0]]);
+    const pid = (await holder.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    // Attach a rejection handler immediately while the observer polls the DB.
+    outcome = measured.execute(command()).then(value => ({ value }), error => ({ error }));
+    const deadline = performance.now() + 3000;
+    let blocked = false;
+    while (performance.now() < deadline) {
+      blocked = (await db.query(
+        'SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))) AS blocked', [pid],
+      )).rows[0].blocked;
+      if (blocked) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(blocked, true, 'PostgreSQL must confirm a waiter blocked by the holder connection');
+    assert.deepEqual(telemetry.snapshot().counters, { attempts: 1 });
+    assert.equal(await balanceOf(0), '100');
+    assert.equal(await balanceOf(1), '100');
+    assert.equal(await entryCount(), 0);
+    const holdStart = performance.now();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    const heldAfterDetectionMs = performance.now() - holdStart;
+    await holder.query('COMMIT'); open = false;
+    const result = await outcome;
+    if (result.error) throw result.error;
+    assert.equal(result.value.isReplay, false);
+    const snapshot = await recordTelemetry('lock-wait', telemetry, context, {
+      blockingConfirmed: blocked, heldAfterDetectionMs,
+    });
+    assert.deepEqual(snapshot.counters, { attempts: 1, committed: 1 });
+    assert.equal(snapshot.timings.account_lock_query.count, 1);
+    assert.ok(snapshot.timings.account_lock_query.maxMs >= heldAfterDetectionMs,
+      'The locking-query duration must include the confirmed held interval');
+    assert.equal(await balanceOf(0), '90');
+    assert.equal(await balanceOf(1), '110');
+    assert.equal(await transferCount(), 1);
+    assert.equal(await entryCount(), 2);
+    const serialized = JSON.stringify(snapshot);
+    assert.ok(ids.every(id => !serialized.includes(id)));
+    assert.ok(!serialized.includes(userId));
+  } finally {
+    try { if (connected && open) await holder.query('ROLLBACK'); }
+    finally {
+      await holder.end();
+      if (outcome) await outcome;
+    }
+  }
+});
+
+test('telemetry: insufficient funds records a rejected callback without committing or retrying', async context => {
+  const telemetry = new MoneyMovementTelemetry();
+  const cash = new WithdrawMoneyUseCase(new PrismaUnitOfWork(prisma, telemetry));
+  const cmd = cashCommand({ amount: '101' });
+  const before = await balances();
+  await assert.rejects(cash.execute(cmd), error => error.errorCode === 'INSUFFICIENT_FUNDS');
+  const snapshot = await recordTelemetry('business-rejected', telemetry, context);
+  assert.deepEqual(snapshot.counters, { attempts: 1, rejected: 1 });
+  for (const name of ['transaction_start', 'transaction_callback', 'transaction_finish', 'transaction_attempt', 'account_lock_query']) {
+    assert.equal(snapshot.timings[name].count, 1);
+    assert.ok(Number.isFinite(snapshot.timings[name].sumMs));
+    assert.ok(snapshot.timings[name].sumMs >= 0);
+  }
+  assert.deepEqual(await balances(), before);
+  assert.equal(await entryCount(), 0);
+  assert.equal(await cashKeyCount(cmd.accountId, cmd.idempotencyKey), 0);
+});
+
+for (const exhaust of [false, true]) {
+  test(`telemetry: real post-insert timeout ${exhaust ? 'exhaustion' : 'retry success'} matches committed database state`, { timeout: 30000 }, async context => {
+    const telemetry = new MoneyMovementTelemetry();
+    const timed = unitOfWorkWithLimits({ timeout: CASH_TIMEOUT_MS, maxWait: 5000 }, telemetry);
+    const insertedIds = [];
+    let attempts = 0;
+    const delayed = withContext(ctx => {
+      const attempt = ++attempts;
+      return {
+        ...ctx,
+        transactions: {
+          ...ctx.transactions,
+          create: async input => {
+            const record = await ctx.transactions.create(input);
+            insertedIds.push(record.id);
+            if (exhaust || attempt === 1) {
+              await new Promise(resolve => setTimeout(resolve, CASH_TIMEOUT_MS + 150));
+              await ctx.transactions.findByAccountAndIdempotencyKey(input.accountId, input.idempotencyKey);
+            }
+            return record;
+          },
+        },
+      };
+    }, timed);
+    const cmd = cashCommand();
+    const operation = new DepositMoneyUseCase(delayed).executeWithResult(cmd);
+    if (exhaust) {
+      await assert.rejects(operation, error => error.errorCode === 'TRANSACTION_BUSY' && error.httpStatus === 503);
+    } else {
+      const result = await operation;
+      assert.equal(result.isReplay, false);
+      assert.equal(result.transaction.id, insertedIds[1]);
+    }
+    assert.equal(attempts, 2);
+    assert.equal(insertedIds.length, 2, 'Both attempts must actually insert before telemetry is assessed');
+    const snapshot = await recordTelemetry(exhaust ? 'retry-exhausted' : 'retry-success', telemetry, context, {
+      transactionTimeoutMs: CASH_TIMEOUT_MS, injectedDelayMs: CASH_TIMEOUT_MS + 150,
+      delayedAttempts: exhaust ? 2 : 1,
+    });
+    assert.deepEqual(snapshot.counters, exhaust
+      ? { attempts: 2, rejected: 2, retries: 1, retry_exhausted: 1 }
+      : { attempts: 2, rejected: 1, retries: 1, committed: 1 });
+    for (const name of ['transaction_start', 'transaction_callback', 'transaction_finish', 'transaction_attempt', 'account_lock_query']) {
+      assert.equal(snapshot.timings[name].count, 2);
+      assert.ok(Number.isFinite(snapshot.timings[name].sumMs));
+      assert.ok(snapshot.timings[name].sumMs >= 0);
+    }
+    assert.equal(await balanceOf(0), exhaust ? '100' : '110');
+    assert.equal(await balanceOf(1), '100');
+    assert.equal(await balanceOf(2), '100');
+    assert.equal(await entryCount(), exhaust ? 0 : 1);
+    assert.equal(await cashKeyCount(cmd.accountId, cmd.idempotencyKey), exhaust ? 0 : 1);
+    const abortedIds = exhaust ? insertedIds : [insertedIds[0]];
+    assert.equal(await prisma.financialTransaction.count({ where: { id: { in: abortedIds } } }), 0);
+  });
+}
