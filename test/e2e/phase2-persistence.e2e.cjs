@@ -1078,3 +1078,79 @@ test('transfer write off vs on: the same requests give the same results, balance
   const final = Object.fromEntries(batch.outcome.balances.map((row) => [row.id, row.balance]));
   assert.deepEqual([final[ids[0]], final[ids[1]], final[ids[2]]], ['85', '0', '215']);
 });
+
+// ---------------------------------------------------------------------------
+// Step 07.4: a failing compact write rolls back everything it touched
+// ---------------------------------------------------------------------------
+
+/** Balances, transfers and ledger entries of the fixture, to compare before and after. */
+const fixtureState = async () => ({ balances: await balances(), transfers: await transferCount(), entries: await entryCount() });
+
+/** Locks accounts 0 and 1 like the use case, then posts directly, bypassing its checks. */
+const postDirectly = (overrides) => unitOfWorkInMode('on').execute(async (ctx) => {
+  await ctx.accounts.lockManyForUpdate([ids[0], ids[1]]);
+  return ctx.transfers.post({
+    sourceAccountId: ids[0], destinationAccountId: ids[1], initiatedByUserId: userId,
+    amount: '10', description: null, idempotencyKey: randomUUID(),
+    sourceBalance: '90', destinationBalance: '110',
+    ...overrides,
+  });
+});
+
+/** Matches a PostgreSQL error by constraint name or message, wherever Prisma puts it. */
+const databaseError = (text) => (error) => {
+  const detail = `${error?.message ?? ''} ${JSON.stringify(error?.meta ?? {})} ${error?.cause?.message ?? ''}`;
+  assert.ok(detail.includes(text), `expected "${text}" in: ${detail}`);
+  return true;
+};
+
+for (const [name, overrides, expected] of [
+  // Fails in the transfer insert, after both balances were already updated.
+  ['an unknown initiating user (foreign key)', { initiatedByUserId: randomUUID() }, 'transfers_initiated_by_user_id_fkey'],
+  ['a zero amount (transfer check)', { amount: '0' }, 'transfers_amount_positive_check'],
+  // Fails in the balance update itself.
+  ['a negative source balance (account check)', { sourceBalance: '-1' }, 'bank_accounts_balance_nonnegative_check'],
+  ['a balance over 18 digits (NUMERIC(18,0))', { destinationBalance: '1000000000000000000' }, 'numeric field overflow'],
+]) {
+  test(`transfer write on: ${name} rolls back balances, transfer and entries`, async () => {
+    const before = await fixtureState();
+    await assert.rejects(postDirectly(overrides), databaseError(expected));
+    assert.deepEqual(await fixtureState(), before);
+  });
+}
+
+test('transfer write on: a reused idempotency key (unique) rolls back without touching the first transfer', async () => {
+  const first = await new TransferMoneyUseCase(unitOfWorkInMode('on')).execute(command());
+  const before = await fixtureState();
+  const firstLedger = await storedLedger(first.transfer.id);
+
+  await assert.rejects(
+    postDirectly({ idempotencyKey: first.transfer.idempotencyKey, sourceBalance: '80', destinationBalance: '120' }),
+    databaseError('transfers_source_account_id_idempotency_key_key'),
+  );
+  assert.deepEqual(await fixtureState(), before);
+  assert.deepEqual(await storedLedger(first.transfer.id), firstLedger);
+  assert.equal(await balanceOf(0), '90');
+});
+
+test('transfer write on: a missing destination row writes nothing and rolls back the source balance', async () => {
+  const before = await fixtureState();
+  await assert.rejects(postDirectly({ destinationAccountId: randomUUID() }), /Transfer was not posted/);
+  assert.deepEqual(await fixtureState(), before);
+});
+
+test('transfer write on: an error after the compact write rolls back everything it wrote', async () => {
+  const before = await fixtureState();
+  const failing = withContext((ctx) => ({
+    ...ctx,
+    transfers: {
+      ...ctx.transfers,
+      post: async (input) => {
+        await ctx.transfers.post(input);
+        throw new Error('injected after compact write');
+      },
+    },
+  }), unitOfWorkInMode('on'));
+  await assert.rejects(new TransferMoneyUseCase(failing).execute(command()), /injected after compact write/);
+  assert.deepEqual(await fixtureState(), before);
+});
