@@ -14,6 +14,8 @@ const { PrismaClient } = require('@prisma/client');
 const { PrismaPg } = require('@prisma/adapter-pg');
 const { PrismaUnitOfWork } = require('../../dist/modules/money-movement/infrastructure/persistence/prisma-unit-of-work');
 const { TransferMoneyUseCase } = require('../../dist/modules/money-movement/application/use-cases/transfer-money.use-case');
+const { DepositMoneyUseCase } = require('../../dist/modules/money-movement/application/use-cases/deposit-money.use-case');
+const { WithdrawMoneyUseCase } = require('../../dist/modules/money-movement/application/use-cases/withdraw-money.use-case');
 
 const url = process.env.DATABASE_URL;
 if (!url || !decodeURIComponent(new URL(url).pathname.slice(1)).endsWith('_test')) {
@@ -33,6 +35,13 @@ const command = (overrides = {}) => ({
   sourceAccountId: ids[0],
   destinationAccountNumber: numbers[1],
   initiatedByUserId: userId,
+  amount: '10',
+  idempotencyKey: randomUUID(),
+  ...overrides,
+});
+const cashCommand = (overrides = {}) => ({
+  accountId: ids[0],
+  userId,
   amount: '10',
   idempotencyKey: randomUUID(),
   ...overrides,
@@ -199,4 +208,147 @@ test('transfer: an expired transaction is rolled back, retried once, and moves m
   assert.equal(await balanceOf(1), '110');
   assert.equal(await transferCount(), 1);
   assert.equal(await entryCount(), 2);
+});
+
+// ---------------------------------------------------------------------------
+// Step 05.3: cash key scope, length validation and PostgreSQL constraints
+// ---------------------------------------------------------------------------
+
+for (const [name, UseCase, expectedBalance, secondBalance] of [
+  ['deposit', DepositMoneyUseCase, '110', '111'],
+  ['withdrawal', WithdrawMoneyUseCase, '90', '89'],
+]) {
+  test(`cash ${name}: one key identifies independent requests on different accounts`, async () => {
+    const cash = new UseCase(uow);
+    const firstCommand = cashCommand({ description: 'first account request' });
+    const secondCommand = {
+      ...firstCommand, accountId: ids[1], amount: '11', description: 'second account request',
+    };
+    const first = await cash.executeWithResult(firstCommand);
+    const second = await cash.executeWithResult(secondCommand);
+    assert.equal(first.isReplay, false);
+    assert.equal(second.isReplay, false);
+    assert.notEqual(first.transaction.id, second.transaction.id);
+    assert.equal(await balanceOf(0), expectedBalance);
+    assert.equal(await balanceOf(1), secondBalance);
+    assert.equal(await balanceOf(2), '100');
+    assert.equal(await entryCount(), 2);
+
+    const stored = await db.query(
+      'SELECT account_id AS "accountId", idempotency_key AS key FROM financial_transactions WHERE idempotency_key = $1 AND account_id = ANY($2::text[]) ORDER BY account_id',
+      [firstCommand.idempotencyKey, ids],
+    );
+    assert.equal(stored.rows.length, 2);
+    assert.deepEqual(stored.rows.map(row => row.accountId).sort(), [ids[0], ids[1]].sort());
+    assert.ok(stored.rows.every(row => row.key === firstCommand.idempotencyKey));
+
+    const beforeReplay = await balances();
+    for (const [cmd, original] of [[firstCommand, first], [secondCommand, second]]) {
+      assert.deepEqual(await cash.executeWithResult(cmd), { transaction: original.transaction, isReplay: true });
+      assert.equal(Object.hasOwn(original.transaction, 'idempotencyKey'), false);
+    }
+    assert.equal(await uow.execute(ctx =>
+      ctx.transactions.findByAccountAndIdempotencyKey(ids[2], firstCommand.idempotencyKey)), null);
+    assert.deepEqual(await balances(), beforeReplay);
+    assert.equal(await entryCount(), 2);
+  });
+
+  for (const length of [16, 128]) {
+    test(`cash ${name}: a trimmed ${length}-character key is stored exactly and can be replayed`, async () => {
+      const cash = new UseCase(uow);
+      const key = 'k'.repeat(length);
+      const cmd = cashCommand({ idempotencyKey: key });
+      const first = await cash.executeWithResult({ ...cmd, idempotencyKey: `  ${key}  ` });
+      assert.equal(first.isReplay, false);
+      assert.equal(first.transaction.balanceAfter, expectedBalance);
+      assert.equal(Object.hasOwn(first.transaction, 'idempotencyKey'), false);
+
+      const stored = await db.query(
+        'SELECT idempotency_key AS key, char_length(idempotency_key) AS "keyLength" FROM financial_transactions WHERE id = $1',
+        [first.transaction.id],
+      );
+      assert.deepEqual(stored.rows, [{ key, keyLength: length }]);
+      const found = await uow.execute(ctx => ctx.transactions.findByAccountAndIdempotencyKey(ids[0], key));
+      assert.deepEqual(found, first.transaction);
+      assert.equal(Object.hasOwn(found, 'idempotencyKey'), false);
+      assert.deepEqual(await cash.executeWithResult(cmd), { transaction: first.transaction, isReplay: true });
+      assert.equal(await balanceOf(0), expectedBalance);
+      assert.equal(await entryCount(), 1);
+    });
+  }
+
+  test(`cash ${name}: invalid supplied key lengths fail without changing balances or entries`, async () => {
+    const cash = new UseCase(uow);
+    const before = await balances();
+    // Minimum length and trimming are application rules; VARCHAR enforces the
+    // database maximum separately, as tested below using direct SQL.
+    for (const idempotencyKey of ['', '   ', 'x'.repeat(15), `  ${'x'.repeat(15)}  `, 'x'.repeat(129)]) {
+      await assert.rejects(cash.execute(cashCommand({ idempotencyKey })),
+        error => error.errorCode === 'VALIDATION_ERROR' && error.httpStatus === 400);
+      assert.deepEqual(await balances(), before);
+      assert.equal(await entryCount(), 0);
+    }
+  });
+}
+
+test('cash: the database rejects duplicate account/key pairs across deposits and withdrawals without application locking', async () => {
+  const deposit = new DepositMoneyUseCase(uow);
+  const cmd = cashCommand();
+  const original = await deposit.execute(cmd);
+  const before = await balances();
+
+  // Bypass both the account lock and replay lookup. Each attempted row has a
+  // fresh ID and valid cash fields, so the account/key index must reject it.
+  for (const [type, referenceType, balanceAfter] of [
+    ['CREDIT', 'CASH_DEPOSIT', '120'],
+    ['DEBIT', 'CASH_WITHDRAWAL', '100'],
+  ]) {
+    await assert.rejects(db.query(
+      `INSERT INTO financial_transactions
+       (id, account_id, transaction_type, reference_type, amount, balance_after, idempotency_key)
+       VALUES ($1, $2, $3, $4, 10, $5, $6)`,
+      [randomUUID(), ids[0], type, referenceType, balanceAfter, cmd.idempotencyKey],
+    ), error => error.code === '23505' &&
+      error.constraint === 'financial_transactions_account_id_idempotency_key_key');
+    assert.deepEqual(await balances(), before);
+    assert.equal(await entryCount(), 1);
+  }
+  assert.deepEqual(await deposit.executeWithResult(cmd), { transaction: original, isReplay: true });
+  assert.deepEqual(await balances(), before);
+  assert.equal(await entryCount(), 1);
+});
+
+test('cash: PostgreSQL rejects a key over VARCHAR(128) even when command validation is bypassed', async () => {
+  const before = await balances();
+  await assert.rejects(db.query(
+    `INSERT INTO financial_transactions
+     (id, account_id, transaction_type, reference_type, amount, balance_after, idempotency_key)
+     VALUES ($1, $2, 'CREDIT', 'CASH_DEPOSIT', 10, 110, $3)`,
+    [randomUUID(), ids[0], 'x'.repeat(129)],
+  ), error => error.code === '22001');
+  assert.deepEqual(await balances(), before);
+  assert.equal(await entryCount(), 0);
+});
+
+test('cash: repeated unkeyed deposits and withdrawals keep NULL keys and remain separate movements', async () => {
+  const deposit = new DepositMoneyUseCase(uow);
+  const withdraw = new WithdrawMoneyUseCase(uow);
+  const { idempotencyKey, ...legacy } = cashCommand();
+  const before = await balances();
+  const records = [];
+  for (const cash of [deposit, deposit, withdraw, withdraw]) {
+    const result = await cash.executeWithResult(legacy);
+    assert.equal(result.isReplay, false);
+    assert.equal(Object.hasOwn(result.transaction, 'idempotencyKey'), false);
+    records.push(result.transaction);
+  }
+  assert.equal(new Set(records.map(record => record.id)).size, 4);
+  assert.deepEqual(records.map(record => record.balanceAfter), ['110', '120', '110', '100']);
+  const stored = await db.query(
+    'SELECT idempotency_key AS key FROM financial_transactions WHERE account_id = $1', [ids[0]],
+  );
+  assert.equal(stored.rows.length, 4);
+  assert.ok(stored.rows.every(row => row.key === null));
+  assert.deepEqual(await balances(), before);
+  assert.equal(await entryCount(), 4);
 });
