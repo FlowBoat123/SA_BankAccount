@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
 const { createServer } = require('node:net');
+const { createServer: createHttpServer, request: httpRequest } = require('node:http');
 const { randomUUID } = require('node:crypto');
 const { resolve } = require('node:path');
 const { Client } = require('pg');
@@ -76,6 +77,74 @@ async function accountLedgerState(accountId) {
      FROM financial_transactions WHERE account_id = $1 ORDER BY id`, [accountId],
   );
   return { balance: accounts.rows[0].balance, entries: entries.rows };
+}
+
+async function cashRequestWithDroppedResponse(path, { body, token, idempotencyKey }) {
+  let upstreamResponse, proxyError, requestCount = 0;
+  let finishHandler;
+  const handled = new Promise(resolve => { finishHandler = resolve; });
+  const proxy = createHttpServer(async (request, response) => {
+    requestCount++;
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const upstream = await fetch(`${base}${path}`, {
+        method: 'POST', signal: AbortSignal.timeout(10000),
+        headers: {
+          'Content-Type': request.headers['content-type'],
+          Authorization: request.headers.authorization,
+          'Idempotency-Key': request.headers['idempotency-key'],
+        },
+        body: Buffer.concat(chunks),
+      });
+      // A successful API response follows the transaction commit. Read its
+      // complete response, but never forward headers or a body to the caller.
+      upstreamResponse = { status: upstream.status, envelope: await upstream.json() };
+    } catch (error) {
+      proxyError = error;
+    } finally {
+      response.destroy();
+      finishHandler();
+    }
+  });
+  await new Promise((resolve, reject) => {
+    proxy.once('error', reject);
+    proxy.listen(0, '127.0.0.1', resolve);
+  });
+
+  try {
+    const payload = JSON.stringify(body);
+    // Use one native HTTP request: there is no automatic client retry, and a
+    // timeout or a received HTTP response must fail rather than simulate loss.
+    await assert.rejects(new Promise((_resolve, reject) => {
+      const client = httpRequest({
+        hostname: '127.0.0.1', port: proxy.address().port, path: '/drop', method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload),
+          Authorization: `Bearer ${token}`, 'Idempotency-Key': idempotencyKey, Connection: 'close',
+        },
+      }, response => {
+        response.resume();
+        reject(new Error('Expected a dropped socket, but the caller received an HTTP response'));
+      });
+      client.once('error', reject);
+      client.setTimeout(15000, () => {
+        client.destroy(Object.assign(new Error('Lost-response client timed out'), { code: 'ETIMEDOUT' }));
+      });
+      client.end(payload);
+    }), { code: 'ECONNRESET' });
+    await handled;
+    if (proxyError) throw proxyError;
+    assert.equal(requestCount, 1);
+    return upstreamResponse;
+  } finally {
+    const closed = new Promise((resolve, reject) => {
+      proxy.close(error => error ? reject(error) : resolve());
+    });
+    proxy.closeAllConnections();
+    await closed;
+    if (requestCount > 0) await handled;
+  }
 }
 
 async function register(name) {
@@ -419,5 +488,112 @@ for (const [type, referenceType, expectedBalance] of [
     assert.deepEqual(await accountLedgerState(account.id), state);
     assert.equal(state.balance, expectedBalance);
     assert.equal(state.entries.length, before.entries.length + 1);
+  });
+}
+
+// Step 05.2: committed requests whose response is lost, and replay after close.
+for (const [type, referenceType, expectedBalance] of [
+  ['CREDIT', 'CASH_DEPOSIT', '110'],
+  ['DEBIT', 'CASH_WITHDRAWAL', '90'],
+]) {
+  test(`cash HTTP ${type}: a socket lost after commit replays the original entry without posting again`, { timeout: 30000 }, async () => {
+    const account = await open(alice, '100');
+    const path = `/accounts/${account.id}/transactions`;
+    const key = randomUUID();
+    const headers = { 'Idempotency-Key': key };
+    const body = { type, amount: '10', description: 'response lost after cash commit' };
+    const before = await accountLedgerState(account.id);
+
+    const observed = await cashRequestWithDroppedResponse(path, {
+      body, token: alice.token, idempotencyKey: key,
+    });
+    assert.equal(observed.status, 201);
+    assert.equal(observed.envelope.success, true);
+    const original = observed.envelope.data;
+    assert.equal(original.accountId, account.id);
+    assert.equal(original.transactionType, type);
+    assert.equal(original.referenceType, referenceType);
+    assert.equal(original.amount, body.amount);
+    assert.equal(original.balanceAfter, expectedBalance);
+    assert.equal(Object.hasOwn(original, 'idempotencyKey'), false);
+
+    // Verify the first request really committed, independently of the response
+    // captured by the proxy, before sending the caller's retry.
+    const committed = await accountLedgerState(account.id);
+    assert.equal(committed.balance, expectedBalance);
+    assert.equal(committed.entries.length, before.entries.length + 1);
+    assert.deepEqual(committed.entries.filter(entry => entry.id !== original.id), before.entries);
+    assert.deepEqual(committed.entries.find(entry => entry.id === original.id), {
+      id: original.id, transactionType: type, referenceType,
+      amount: body.amount, balanceAfter: expectedBalance, description: body.description, idempotencyKey: key,
+    });
+
+    for (let retry = 0; retry < 2; retry++) {
+      const replay = await http(path, { method: 'POST', token: alice.token, body, headers, status: 200 });
+      assert.deepEqual(replay.data, original);
+      assert.deepEqual(await accountLedgerState(account.id), committed);
+    }
+    assert.equal((await http(`/accounts/${account.id}`, { token: alice.token })).data.currentBalance, expectedBalance);
+    const history = await http(`${path}?page=1&limit=100`, { token: alice.token });
+    assert.equal(history.pagination.total, committed.entries.length);
+    assert.equal(history.data.filter(entry => entry.id === original.id).length, 1);
+    assert.ok(history.data.every(entry => !Object.hasOwn(entry, 'idempotencyKey')));
+  });
+
+  test(`cash HTTP ${type}: replay survives later writes and account closure while new movements remain blocked`, async () => {
+    const account = await open(alice, '100');
+    const path = `/accounts/${account.id}/transactions`;
+    const key = randomUUID();
+    const headers = { 'Idempotency-Key': key };
+    const body = { type, amount: '10', description: 'original snapshot before close' };
+    const before = await accountLedgerState(account.id);
+    const original = (await http(path, {
+      method: 'POST', token: alice.token, body, headers, status: 201,
+    })).data;
+
+    // Bring the current balance to zero through the API so closure follows the
+    // real business rules, rather than changing account state directly in SQL.
+    const settlement = (await http(path, {
+      method: 'POST', token: alice.token, status: 201,
+      headers: { 'Idempotency-Key': randomUUID() },
+      body: { type: 'DEBIT', amount: expectedBalance, description: 'withdraw remaining balance to close' },
+    })).data;
+    assert.equal(settlement.balanceAfter, '0');
+    await http(`/accounts/${account.id}`, { method: 'DELETE', token: alice.token, status: 204 });
+    const closed = (await http(`/accounts/${account.id}`, { token: alice.token })).data;
+    assert.equal(closed.status, 'CLOSED');
+    assert.equal(closed.currentBalance, '0');
+    assert.ok(closed.closedAt);
+
+    const state = await accountLedgerState(account.id);
+    assert.equal(state.balance, '0');
+    assert.equal(state.entries.length, before.entries.length + 2);
+    assert.deepEqual(state.entries.filter(entry => entry.id !== original.id && entry.id !== settlement.id), before.entries);
+    assert.deepEqual(state.entries.find(entry => entry.id === original.id), {
+      id: original.id, transactionType: type, referenceType,
+      amount: body.amount, balanceAfter: expectedBalance, description: body.description, idempotencyKey: key,
+    });
+
+    const replay = await http(path, { method: 'POST', token: alice.token, body, headers, status: 200 });
+    assert.deepEqual(replay.data, original);
+    assert.equal(replay.data.balanceAfter, expectedBalance);
+    assert.equal(Object.hasOwn(replay.data, 'idempotencyKey'), false);
+    assert.deepEqual(await accountLedgerState(account.id), state);
+
+    await http(path, {
+      method: 'POST', token: alice.token, body: { ...body, amount: '11' }, headers,
+      status: 409, code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    await http(path, {
+      method: 'POST', token: alice.token, body, headers: { 'Idempotency-Key': randomUUID() },
+      status: 409, code: 'ACCOUNT_NOT_ACTIVE',
+    });
+    await http(path, { method: 'POST', token: alice.token, body, status: 409, code: 'ACCOUNT_NOT_ACTIVE' });
+    await http(path, { method: 'POST', token: bob.token, body, headers, status: 404, code: 'ACCOUNT_NOT_FOUND' });
+    assert.deepEqual(await accountLedgerState(account.id), state);
+    const history = await http(`${path}?page=1&limit=100`, { token: alice.token });
+    assert.equal(history.pagination.total, state.entries.length);
+    assert.deepEqual(history.data.find(entry => entry.id === original.id), original);
+    assert.ok(history.data.every(entry => !Object.hasOwn(entry, 'idempotencyKey')));
   });
 }
