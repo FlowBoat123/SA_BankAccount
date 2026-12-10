@@ -52,9 +52,18 @@ const balances = async () => (await db.query(
 const balanceOf = async (index) => (await balances()).find((row) => row.id === ids[index]).balance;
 const transferCount = () => prisma.transfer.count({ where: { initiatedByUserId: userId } });
 const entryCount = () => prisma.financialTransaction.count({ where: { accountId: { in: ids } } });
+const cashKeyCount = (accountId, idempotencyKey) =>
+  prisma.financialTransaction.count({ where: { accountId, idempotencyKey } });
 
 /** Runs the real unit of work but lets a test replace context methods inside the transaction. */
-const withContext = (patch) => ({ execute: (work) => uow.execute((ctx) => work(patch(ctx))) });
+const withContext = (patch, transactionUow = uow) => ({
+  execute: (work) => transactionUow.execute((ctx) => work(patch(ctx))),
+});
+
+/** Apply test-local limits while retaining real Prisma transactions and queries. */
+const unitOfWorkWithLimits = (options) => new PrismaUnitOfWork({
+  $transaction: (work) => prisma.$transaction(work, options),
+});
 
 async function deleteFixtureRows() {
   await db.query('DELETE FROM financial_transactions WHERE account_id = ANY($1::text[])', [ids]);
@@ -351,4 +360,357 @@ test('cash: repeated unkeyed deposits and withdrawals keep NULL keys and remain 
   assert.ok(stored.rows.every(row => row.key === null));
   assert.deepEqual(await balances(), before);
   assert.equal(await entryCount(), 4);
+});
+
+// ---------------------------------------------------------------------------
+// Step 05.4: cash rollback, timeouts after insertion and mixed money writes
+// ---------------------------------------------------------------------------
+
+const CASH_TIMEOUT_MS = 1000;
+
+for (const [name, UseCase, expectedBalance, secondBalance] of [
+  ['deposit', DepositMoneyUseCase, '110', '120'],
+  ['withdrawal', WithdrawMoneyUseCase, '90', '80'],
+]) {
+  test(`cash ${name}: a failure after ledger insertion rolls back the balance, entry and key`, async () => {
+    const cmd = cashCommand();
+    const before = await balances();
+    let attempts = 0;
+    let insertedId;
+    const failing = withContext(ctx => {
+      attempts++;
+      return {
+        ...ctx,
+        transactions: {
+          ...ctx.transactions,
+          create: async input => {
+            const record = await ctx.transactions.create(input);
+            insertedId = record.id;
+            throw new Error('injected cash failure after ledger insertion');
+          },
+        },
+      };
+    });
+
+    await assert.rejects(new UseCase(failing).execute(cmd), /injected cash failure after ledger insertion/);
+    assert.equal(attempts, 1, 'A generic application error must not be retried');
+    assert.equal(typeof insertedId, 'string', 'The failure must occur after a real insert');
+    assert.deepEqual(await balances(), before);
+    assert.equal(await entryCount(), 0);
+    assert.equal(await cashKeyCount(cmd.accountId, cmd.idempotencyKey), 0);
+    assert.equal(await prisma.financialTransaction.findUnique({ where: { id: insertedId } }), null);
+    assert.equal(await transferCount(), 0);
+
+    const cash = new UseCase(uow);
+    const posted = await cash.executeWithResult(cmd);
+    assert.equal(posted.isReplay, false);
+    assert.notEqual(posted.transaction.id, insertedId);
+    assert.equal(await balanceOf(0), expectedBalance);
+    assert.equal(await entryCount(), 1);
+    assert.deepEqual(await cash.executeWithResult(cmd), { transaction: posted.transaction, isReplay: true });
+    assert.equal(await balanceOf(0), expectedBalance);
+    assert.equal(await entryCount(), 1);
+  });
+
+  test(`cash ${name}: a unique-key failure during ledger insertion rolls back the preceding balance update`, async () => {
+    const cash = new UseCase(uow);
+    const originalCommand = cashCommand();
+    const original = await cash.execute(originalCommand);
+    const cmd = cashCommand();
+    const before = await balances();
+    let attempts = 0;
+    const duplicate = withContext(ctx => {
+      attempts++;
+      return {
+        ...ctx,
+        transactions: {
+          ...ctx.transactions,
+          // The use case has already updated the balance for this fresh key.
+          // Force the real INSERT to collide with the earlier committed key.
+          create: input => ctx.transactions.create({ ...input, idempotencyKey: originalCommand.idempotencyKey }),
+        },
+      };
+    });
+
+    await assert.rejects(new UseCase(duplicate).execute(cmd), error => error.code === 'P2002');
+    assert.equal(attempts, 1, 'Constraint errors must not be retried');
+    assert.deepEqual(await balances(), before);
+    assert.equal(await entryCount(), 1);
+    assert.equal(await cashKeyCount(cmd.accountId, cmd.idempotencyKey), 0);
+    assert.equal(await cashKeyCount(originalCommand.accountId, originalCommand.idempotencyKey), 1);
+    assert.deepEqual(await cash.execute(originalCommand), original);
+
+    const posted = await cash.executeWithResult(cmd);
+    assert.equal(posted.isReplay, false);
+    assert.equal(await balanceOf(0), secondBalance);
+    assert.equal(await entryCount(), 2);
+    assert.deepEqual(await cash.executeWithResult(cmd), { transaction: posted.transaction, isReplay: true });
+    assert.equal(await balanceOf(0), secondBalance);
+    assert.equal(await entryCount(), 2);
+  });
+
+  test(`cash ${name}: timeout after ledger insertion rolls back before one retry commits exactly once`, { timeout: 30000 }, async () => {
+    const cmd = cashCommand();
+    const before = await balances();
+    const insertedIds = [];
+    let attempts = 0;
+    const timed = unitOfWorkWithLimits({ timeout: CASH_TIMEOUT_MS, maxWait: 5000 });
+    const delayed = withContext(ctx => {
+      const attempt = ++attempts;
+      return {
+        ...ctx,
+        transactions: {
+          ...ctx.transactions,
+          create: async input => {
+            const record = await ctx.transactions.create(input);
+            insertedIds.push(record.id);
+            if (attempt === 1) {
+              await new Promise(resolve => setTimeout(resolve, CASH_TIMEOUT_MS + 150));
+              // Query the real expired transaction so Prisma reports P2028.
+              await ctx.transactions.findByAccountAndIdempotencyKey(input.accountId, input.idempotencyKey);
+            }
+            return record;
+          },
+        },
+      };
+    }, timed);
+
+    const posted = await new UseCase(delayed).executeWithResult(cmd);
+    assert.equal(attempts, 2);
+    assert.equal(insertedIds.length, 2, 'Both attempts must reach the real ledger insert');
+    assert.notEqual(insertedIds[0], insertedIds[1]);
+    assert.equal(posted.isReplay, false);
+    assert.equal(posted.transaction.id, insertedIds[1]);
+    assert.equal(await prisma.financialTransaction.findUnique({ where: { id: insertedIds[0] } }), null);
+    assert.deepEqual(await balances(), before.map(row => ({
+      ...row, balance: row.id === cmd.accountId ? expectedBalance : row.balance,
+    })));
+    assert.equal(await entryCount(), 1);
+    assert.equal(await cashKeyCount(cmd.accountId, cmd.idempotencyKey), 1);
+    assert.equal(await transferCount(), 0);
+    assert.deepEqual(await new UseCase(uow).executeWithResult(cmd), { transaction: posted.transaction, isReplay: true });
+    assert.equal(await balanceOf(0), expectedBalance);
+    assert.equal(await entryCount(), 1);
+  });
+
+  test(`cash ${name}: two timeouts after ledger insertion return 503 and leave the key available`, { timeout: 30000 }, async () => {
+    const cmd = cashCommand();
+    const before = await balances();
+    const insertedIds = [];
+    let attempts = 0;
+    const timed = unitOfWorkWithLimits({ timeout: CASH_TIMEOUT_MS, maxWait: 5000 });
+    const alwaysExpired = withContext(ctx => {
+      attempts++;
+      return {
+        ...ctx,
+        transactions: {
+          ...ctx.transactions,
+          create: async input => {
+            const record = await ctx.transactions.create(input);
+            insertedIds.push(record.id);
+            await new Promise(resolve => setTimeout(resolve, CASH_TIMEOUT_MS + 150));
+            await ctx.transactions.findByAccountAndIdempotencyKey(input.accountId, input.idempotencyKey);
+            return record;
+          },
+        },
+      };
+    }, timed);
+
+    await assert.rejects(new UseCase(alwaysExpired).execute(cmd),
+      error => error.errorCode === 'TRANSACTION_BUSY' && error.httpStatus === 503);
+    assert.equal(attempts, 2);
+    assert.equal(insertedIds.length, 2);
+    assert.equal(new Set(insertedIds).size, 2);
+    assert.equal(await prisma.financialTransaction.count({ where: { id: { in: insertedIds } } }), 0);
+    assert.deepEqual(await balances(), before);
+    assert.equal(await entryCount(), 0);
+    assert.equal(await cashKeyCount(cmd.accountId, cmd.idempotencyKey), 0);
+    assert.equal(await transferCount(), 0);
+
+    const cash = new UseCase(uow);
+    const posted = await cash.executeWithResult(cmd);
+    assert.equal(posted.isReplay, false);
+    assert.equal(insertedIds.includes(posted.transaction.id), false);
+    assert.deepEqual(await cash.executeWithResult(cmd), { transaction: posted.transaction, isReplay: true });
+    assert.equal(await balanceOf(0), expectedBalance);
+    assert.equal(await entryCount(), 1);
+  });
+}
+
+test('cash and cyclic transfers: concurrent original requests and replay reconcile every balance and ledger entry', { timeout: 45000 }, async () => {
+  // Allow longer pool waits for this integrity scenario on a busy local CPU.
+  const concurrentUow = unitOfWorkWithLimits({ maxWait: 10000, timeout: 10000 });
+  const deposit = new DepositMoneyUseCase(concurrentUow);
+  const withdraw = new WithdrawMoneyUseCase(concurrentUow);
+  const mixedTransfer = new TransferMoneyUseCase(concurrentUow);
+  const transferCommands = [];
+  const cashCommands = [];
+  const jobs = [];
+
+  for (let i = 0; i < 12; i++) {
+    const destinationId = ids[(i + 1) % 3];
+    const transferCommand = command({
+      sourceAccountId: ids[i % 3], destinationAccountNumber: numbers[(i + 1) % 3], amount: '1',
+    });
+    transferCommands.push({ cmd: transferCommand, destinationId });
+    for (let copy = 0; copy < 2; copy++) {
+      jobs.push({ kind: 'transfer', cmd: transferCommand, run: () => mixedTransfer.execute(transferCommand) });
+    }
+    if (i < 9) {
+      for (const [cash, type, referenceType, amount] of [
+        [deposit, 'CREDIT', 'CASH_DEPOSIT', '2'],
+        [withdraw, 'DEBIT', 'CASH_WITHDRAWAL', '1'],
+      ]) {
+        const cmd = cashCommand({ accountId: ids[i % 3], amount });
+        cashCommands.push({ cmd, type, referenceType });
+        for (let copy = 0; copy < 2; copy++) {
+          jobs.push({ kind: 'cash', cmd, run: () => cash.executeWithResult(cmd) });
+        }
+      }
+    }
+  }
+
+  // Start all 60 callers without awaiting individual writes, and settle them
+  // before assertions so a failed caller cannot short-circuit the other jobs.
+  const settled = await Promise.allSettled(jobs.map(async job => ({
+    kind: job.kind, cmd: job.cmd, result: await job.run(),
+  })));
+  const rejected = settled.filter(result => result.status === 'rejected');
+  assert.equal(rejected.length, 0,
+    rejected.map(result => result.reason?.stack || String(result.reason)).join('\n'));
+  const results = settled.map(result => result.value);
+  const transferResults = results.filter(result => result.kind === 'transfer');
+  const cashResults = results.filter(result => result.kind === 'cash');
+  assert.equal(transferResults.filter(result => !result.result.isReplay).length, transferCommands.length);
+  assert.equal(transferResults.filter(result => result.result.isReplay).length, transferCommands.length);
+  assert.equal(cashResults.filter(result => !result.result.isReplay).length, cashCommands.length);
+  assert.equal(cashResults.filter(result => result.result.isReplay).length, cashCommands.length);
+
+  const finalBalances = await balances();
+  // Each account has four incoming/outgoing transfers and three cash pairs
+  // (+2, -1). The expected net cash increase is 3 per account, not zero.
+  assert.ok(finalBalances.every(row => row.balance === '103'));
+  assert.equal(finalBalances.reduce((sum, row) => sum + BigInt(row.balance), 0n), 309n);
+  assert.equal(await transferCount(), 12);
+  assert.equal(await entryCount(), 42);
+  const storedTransfers = (await db.query(
+    `SELECT id, source_account_id AS "sourceAccountId", destination_account_id AS "destinationAccountId",
+            amount::text, idempotency_key AS "idempotencyKey"
+     FROM transfers WHERE initiated_by_user_id = $1`, [userId],
+  )).rows;
+  const entries = (await db.query(
+    `SELECT id, account_id AS "accountId", transfer_id AS "transferId",
+            transaction_type AS "transactionType", reference_type AS "referenceType",
+            amount::text, balance_after::text AS "balanceAfter", idempotency_key AS "idempotencyKey"
+     FROM financial_transactions WHERE account_id = ANY($1::text[])`, [ids],
+  )).rows;
+  assert.equal(storedTransfers.length, 12);
+  assert.equal(entries.length, 42);
+  assert.ok(entries.every(entry => BigInt(entry.balanceAfter) >= 0n));
+
+  for (const { cmd, destinationId } of transferCommands) {
+    const stored = storedTransfers.filter(row =>
+      row.sourceAccountId === cmd.sourceAccountId && row.idempotencyKey === cmd.idempotencyKey);
+    assert.equal(stored.length, 1);
+    const record = stored[0];
+    assert.equal(record.destinationAccountId, destinationId);
+    assert.equal(record.amount, cmd.amount);
+    const replies = transferResults.filter(reply => reply.cmd === cmd);
+    assert.equal(replies.length, 2);
+    assert.equal(replies.filter(reply => !reply.result.isReplay).length, 1);
+    assert.ok(replies.every(reply => reply.result.transfer.id === record.id));
+    const pair = entries.filter(entry => entry.transferId === record.id);
+    assert.equal(pair.length, 2);
+    assert.equal(pair.filter(entry => entry.accountId === cmd.sourceAccountId &&
+      entry.transactionType === 'DEBIT' && entry.referenceType === 'TRANSFER_OUT').length, 1);
+    assert.equal(pair.filter(entry => entry.accountId === destinationId &&
+      entry.transactionType === 'CREDIT' && entry.referenceType === 'TRANSFER_IN').length, 1);
+    assert.ok(pair.every(entry => entry.amount === cmd.amount && entry.idempotencyKey === null));
+  }
+
+  for (const { cmd, type, referenceType } of cashCommands) {
+    const stored = entries.filter(entry =>
+      entry.accountId === cmd.accountId && entry.idempotencyKey === cmd.idempotencyKey);
+    assert.equal(stored.length, 1);
+    const entry = stored[0];
+    assert.equal(entry.transferId, null);
+    assert.equal(entry.transactionType, type);
+    assert.equal(entry.referenceType, referenceType);
+    assert.equal(entry.amount, cmd.amount);
+    const replies = cashResults.filter(reply => reply.cmd === cmd);
+    assert.equal(replies.length, 2);
+    assert.equal(replies.filter(reply => !reply.result.isReplay).length, 1);
+    for (const reply of replies) {
+      assert.equal(reply.result.transaction.id, entry.id);
+      assert.equal(reply.result.transaction.balanceAfter, entry.balanceAfter);
+      assert.equal(Object.hasOwn(reply.result.transaction, 'idempotencyKey'), false);
+    }
+  }
+
+  for (const account of finalBalances) {
+    const reconciled = entries.filter(entry => entry.accountId === account.id).reduce((sum, entry) =>
+      sum + (entry.transactionType === 'CREDIT' ? BigInt(entry.amount) : -BigInt(entry.amount)), 100n);
+    assert.equal(account.balance, reconciled.toString());
+  }
+});
+
+test('cash withdrawal and transfer: competing debits cannot overdraw and a rejected key remains reusable after funding', { timeout: 30000 }, async () => {
+  const deposit = new DepositMoneyUseCase(uow);
+  const withdraw = new WithdrawMoneyUseCase(uow);
+  const cashCmd = cashCommand({ amount: '60' });
+  const transferCmd = command({ amount: '60' });
+  const settled = await Promise.allSettled([
+    withdraw.executeWithResult(cashCmd),
+    transfer.execute(transferCmd),
+  ]);
+  assert.equal(settled.filter(result => result.status === 'fulfilled').length, 1);
+  const rejected = settled.filter(result => result.status === 'rejected');
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.errorCode, 'INSUFFICIENT_FUNDS');
+  const cashWon = settled[0].status === 'fulfilled';
+  assert.equal(await balanceOf(0), '40');
+  assert.equal(await balanceOf(1), cashWon ? '100' : '160');
+  assert.equal(await balanceOf(2), '100');
+  assert.equal(await transferCount(), cashWon ? 0 : 1);
+  assert.equal(await entryCount(), cashWon ? 1 : 2);
+  assert.equal(await cashKeyCount(ids[0], cashCmd.idempotencyKey), cashWon ? 1 : 0);
+  assert.equal(await prisma.transfer.count({ where: {
+    sourceAccountId: ids[0], idempotencyKey: transferCmd.idempotencyKey,
+  } }), cashWon ? 0 : 1);
+  const beforeReplay = await balances();
+  const winnerReplay = cashWon
+    ? await withdraw.executeWithResult(cashCmd)
+    : await transfer.execute(transferCmd);
+  assert.equal(winnerReplay.isReplay, true);
+  assert.deepEqual(await balances(), beforeReplay);
+
+  const topUpCmd = cashCommand({ amount: '60' });
+  const topUp = await deposit.executeWithResult(topUpCmd);
+  assert.equal(topUp.isReplay, false);
+  assert.equal(topUp.transaction.balanceAfter, '100');
+  const recovered = cashWon
+    ? await transfer.execute(transferCmd)
+    : await withdraw.executeWithResult(cashCmd);
+  assert.equal(recovered.isReplay, false, 'The insufficient-funds attempt must not reserve its key');
+  assert.equal((await withdraw.executeWithResult(cashCmd)).isReplay, true);
+  assert.equal((await transfer.execute(transferCmd)).isReplay, true);
+  assert.equal((await deposit.executeWithResult(topUpCmd)).isReplay, true);
+  assert.equal(await balanceOf(0), '40');
+  assert.equal(await balanceOf(1), '160');
+  assert.equal(await balanceOf(2), '100');
+  assert.equal(await transferCount(), 1);
+  assert.equal(await entryCount(), 4);
+  assert.equal(await cashKeyCount(ids[0], cashCmd.idempotencyKey), 1);
+  assert.equal(await cashKeyCount(ids[0], topUpCmd.idempotencyKey), 1);
+  const entries = (await db.query(
+    `SELECT account_id AS "accountId", transaction_type AS "transactionType",
+            reference_type AS "referenceType", amount::text, balance_after::text AS "balanceAfter"
+     FROM financial_transactions WHERE account_id = ANY($1::text[]) ORDER BY reference_type::text`, [ids],
+  )).rows;
+  assert.deepEqual(entries, [
+    { accountId: ids[0], transactionType: 'CREDIT', referenceType: 'CASH_DEPOSIT', amount: '60', balanceAfter: '100' },
+    { accountId: ids[0], transactionType: 'DEBIT', referenceType: 'CASH_WITHDRAWAL', amount: '60', balanceAfter: '40' },
+    { accountId: ids[1], transactionType: 'CREDIT', referenceType: 'TRANSFER_IN', amount: '60', balanceAfter: '160' },
+    { accountId: ids[0], transactionType: 'DEBIT', referenceType: 'TRANSFER_OUT', amount: '60', balanceAfter: '40' },
+  ]);
 });
