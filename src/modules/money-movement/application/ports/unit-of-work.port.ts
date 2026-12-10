@@ -63,6 +63,12 @@ export interface TransferRecord {
   createdAt: Date;
 }
 
+/** A new transfer plus the balances both accounts must have after it. */
+export interface PostTransferInput extends CreateTransferInput {
+  sourceBalance: string;
+  destinationBalance: string;
+}
+
 export interface TransferExecutionResult {
   transfer: TransferRecord;
   isReplay: boolean;
