@@ -18,6 +18,11 @@ export class FakeUnitOfWork implements UnitOfWorkPort {
     ): Promise<T> {
       const ctx: MoneyMovementTransactionContext = {
         accounts: {
+          lockManyForUpdate: async (accountIds) => [...new Set(accountIds)].sort()
+            .flatMap(id => {
+              const account = this.accountsDb.get(id);
+              return account ? [account] : [];
+            }),
           lockForUpdate: async (accountId) => {
             return this.accountsDb.get(accountId) || null;
           },

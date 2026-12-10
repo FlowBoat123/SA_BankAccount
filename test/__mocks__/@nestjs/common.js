@@ -16,6 +16,7 @@ const Global      = noopDecorator;
 const Catch       = noopDecorator;
 const SetMetadata = (_key, _val) => noopDecorator();
 const Inject      = noopParamDecorator;
+const Optional    = noopParamDecorator;
 // createParamDecorator returns a factory: CurrentUser() must return a decorator.
 const createParamDecorator = (_fn) => noopParamDecorator;
 
@@ -111,6 +112,7 @@ module.exports = {
   Catch,
   SetMetadata,
   Inject,
+  Optional,
   createParamDecorator,
   Controller,
   Post,

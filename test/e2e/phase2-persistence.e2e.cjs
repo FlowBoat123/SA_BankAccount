@@ -16,6 +16,7 @@ const { PrismaUnitOfWork } = require('../../dist/modules/money-movement/infrastr
 const { TransferMoneyUseCase } = require('../../dist/modules/money-movement/application/use-cases/transfer-money.use-case');
 const { DepositMoneyUseCase } = require('../../dist/modules/money-movement/application/use-cases/deposit-money.use-case');
 const { WithdrawMoneyUseCase } = require('../../dist/modules/money-movement/application/use-cases/withdraw-money.use-case');
+const { MoneyMovementTelemetry } = require('../../dist/common/observability/money-movement-telemetry');
 
 const url = process.env.DATABASE_URL;
 if (!url || !decodeURIComponent(new URL(url).pathname.slice(1)).endsWith('_test')) {
@@ -713,4 +714,62 @@ test('cash withdrawal and transfer: competing debits cannot overdraw and a rejec
     { accountId: ids[1], transactionType: 'CREDIT', referenceType: 'TRANSFER_IN', amount: '60', balanceAfter: '160' },
     { accountId: ids[0], transactionType: 'DEBIT', referenceType: 'TRANSFER_OUT', amount: '60', balanceAfter: '40' },
   ]);
+});
+
+// ---------------------------------------------------------------------------
+// Step 06.1: ordered batch locking and transaction timing on real PostgreSQL
+// ---------------------------------------------------------------------------
+
+test('telemetry: one ordered batch lock deduplicates IDs, omits missing rows and skips an empty batch', async () => {
+  const telemetry = new MoneyMovementTelemetry();
+  const measured = new PrismaUnitOfWork(prisma, telemetry);
+  const before = await balances();
+  const locked = await measured.execute(async ctx => {
+    assert.deepEqual(await ctx.accounts.lockManyForUpdate([]), []);
+    return ctx.accounts.lockManyForUpdate([ids[1], ids[0], ids[1], randomUUID()]);
+  });
+  assert.deepEqual(locked.map(account => account.id), [ids[0], ids[1]].sort());
+  assert.ok(locked.every(account => account.userId === userId && account.currentBalance === '100'));
+  const snapshot = telemetry.snapshot();
+  assert.deepEqual(snapshot.counters, { attempts: 1, committed: 1 });
+  assert.equal(snapshot.timings.account_lock_query.count, 1);
+  assert.ok(Number.isFinite(snapshot.timings.account_lock_query.sumMs));
+  assert.ok(snapshot.timings.account_lock_query.sumMs >= 0);
+  assert.deepEqual(await balances(), before);
+  assert.equal(await entryCount(), 0);
+  assert.equal(await transferCount(), 0);
+});
+
+test('telemetry: each transfer or replay uses one locking query and a committed replay adds no ledger entries', async () => {
+  const telemetry = new MoneyMovementTelemetry();
+  const measured = new TransferMoneyUseCase(new PrismaUnitOfWork(prisma, telemetry));
+  const cmd = command();
+  const first = await measured.execute(cmd);
+  assert.equal(first.isReplay, false);
+  const snapshot = telemetry.snapshot();
+  assert.deepEqual(snapshot.counters, { attempts: 1, committed: 1 });
+  for (const name of [
+    'transaction_start', 'transaction_callback', 'transaction_finish', 'transaction_attempt', 'account_lock_query',
+  ]) {
+    assert.equal(snapshot.timings[name].count, 1);
+    assert.ok(Number.isFinite(snapshot.timings[name].sumMs));
+    assert.ok(snapshot.timings[name].sumMs >= 0);
+  }
+  assert.equal(await balanceOf(0), '90');
+  assert.equal(await balanceOf(1), '110');
+  assert.equal(await transferCount(), 1);
+  assert.equal(await entryCount(), 2);
+
+  const beforeReplay = await balances();
+  const replay = await measured.execute(cmd);
+  assert.equal(replay.isReplay, true);
+  assert.equal(replay.transfer.id, first.transfer.id);
+  const after = telemetry.snapshot();
+  assert.deepEqual(after.counters, { attempts: 2, committed: 2 });
+  assert.equal(after.timings.account_lock_query.count, 2);
+  assert.equal(after.timings.transaction_attempt.count, 2);
+  assert.equal(snapshot.counters.committed, 1, 'The earlier snapshot must stay detached');
+  assert.deepEqual(await balances(), beforeReplay);
+  assert.equal(await transferCount(), 1);
+  assert.equal(await entryCount(), 2);
 });

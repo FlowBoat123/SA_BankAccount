@@ -76,11 +76,13 @@ export interface TransactionExecutionResult {
 export interface MoneyMovementTransactionContext {
   accounts: {
     lockForUpdate(accountId: string): Promise<AccountSnapshot | null>;
+    /** Lock distinct, immutable IDs in database ascending order in one query; missing rows are omitted. */
+    lockManyForUpdate(accountIds: string[]): Promise<AccountSnapshot[]>;
     findByAccountNumber(accountNumber: string): Promise<AccountSnapshot | null>;
     updateBalance(accountId: string, newBalance: string): Promise<void>;
     /**
      * Writes several balances in one statement. The caller must already hold
-     * the row locks of every account (lockForUpdate). Fails if any is missing.
+     * the row locks of every account. Fails if any is missing.
      */
     updateBalances(balances: { accountId: string; balance: string }[]): Promise<void>;
   };

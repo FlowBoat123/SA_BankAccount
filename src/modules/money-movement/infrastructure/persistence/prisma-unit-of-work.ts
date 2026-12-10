@@ -1,4 +1,6 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
+import { performance } from "node:perf_hooks";
+import { MoneyMovementTelemetry } from "@src/common/observability/money-movement-telemetry";
 import { Prisma } from "@prisma/client";
 import type { FinancialTransaction } from "@prisma/client";
 import { PrismaService } from "@src/infrastructure/prisma";
@@ -44,25 +46,58 @@ interface RawAccountLockRow {
 
 @Injectable()
 export class PrismaUnitOfWork implements UnitOfWorkPort {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly telemetry: MoneyMovementTelemetry = new MoneyMovementTelemetry(),
+  ) {}
 
   async execute<T>(
     work: (ctx: MoneyMovementTransactionContext) => Promise<T>,
   ): Promise<T> {
     for (let attempt = 1; ; attempt++) {
+      const start = performance.now();
+      let settled = start;
+      let callbackEnd: number | undefined;
+      this.telemetry.increment('attempts');
       try {
-        return await this.prisma.$transaction(async (tx) => {
+        const result = await this.prisma.$transaction(async (tx) => {
+          const entered = performance.now();
+          // Pool acquisition, BEGIN and adapter overhead, not pure pool wait.
+          this.telemetry.observe('transaction_start', entered - start);
           const ctx = this.buildContext(tx);
-          return work(ctx);
+          try {
+            return await work(ctx);
+          } finally {
+            callbackEnd = performance.now();
+            this.telemetry.observe('transaction_callback', callbackEnd - entered);
+          }
         });
+        settled = performance.now();
+        // Counts committed transactions, including successful read-only replay.
+        this.telemetry.increment('committed');
+        return result;
       } catch (error) {
+        settled = performance.now();
+        // A rejected attempt is not proof of rollback for ambiguous commit or
+        // transport errors. The existing retry policy remains authoritative.
+        this.telemetry.increment('rejected');
         // Retry only when the error proves this attempt was rolled back. Never
         // retry constraint, business, connection or commit-ambiguous errors:
         // the first attempt may have committed and a retry could move money twice.
         if (!isCertainlyAborted(error)) throw error;
-        if (attempt >= MAX_ATTEMPTS) throw new TransactionBusyError();
+        if (attempt >= MAX_ATTEMPTS) {
+          this.telemetry.increment('retry_exhausted');
+          throw new TransactionBusyError();
+        }
+        this.telemetry.increment('retries');
         // Short jitter so the retry does not rejoin the same hot-row queue at once.
         await new Promise((resolve) => setTimeout(resolve, 10 + Math.random() * 30));
+      } finally {
+        // Capture settlement before retry backoff so jitter is not included.
+        this.telemetry.observe('transaction_attempt', settled - start);
+        if (callbackEnd !== undefined) {
+          this.telemetry.observe('transaction_finish', settled - callbackEnd);
+        }
       }
     }
   }
@@ -70,22 +105,41 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
   private buildContext(tx: PrismaTx): MoneyMovementTransactionContext {
     return {
       accounts: {
+        lockManyForUpdate: async (accountIds): Promise<AccountSnapshot[]> => {
+          const ids = [...new Set(accountIds)].sort();
+          if (ids.length === 0) return [];
+          const start = performance.now();
+          try {
+            // Sort immutable IDs before PostgreSQL acquires the row locks.
+            return await tx.$queryRaw<RawAccountLockRow[]>(Prisma.sql`
+              SELECT id, user_id AS "userId", current_balance::text AS "currentBalance", status
+              FROM bank_accounts
+              WHERE id IN (${Prisma.join(ids)})
+              ORDER BY id ASC
+              FOR UPDATE
+            `);
+          } finally {
+            this.telemetry.observe('account_lock_query', performance.now() - start);
+          }
+        },
         lockForUpdate: async (
           accountId: string,
         ): Promise<AccountSnapshot | null> => {
-          const rows = await tx.$queryRaw<RawAccountLockRow[]>(
-            Prisma.sql`
-              SELECT  
-                id,
-                user_id AS "userId",
-                current_balance::text AS "currentBalance",
-                status  
-              FROM bank_accounts
-              WHERE id = ${accountId}
-              FOR UPDATE
-            `,
-          );
-          return rows[0] ?? null;
+          const start = performance.now();
+          try {
+            const rows = await tx.$queryRaw<RawAccountLockRow[]>(
+              Prisma.sql`
+                SELECT id, user_id AS "userId", current_balance::text AS "currentBalance", status
+                FROM bank_accounts
+                WHERE id = ${accountId}
+                FOR UPDATE
+              `,
+            );
+            return rows[0] ?? null;
+          } finally {
+            // SQL execution + row-lock wait + adapter overhead, not pure lock wait.
+            this.telemetry.observe('account_lock_query', performance.now() - start);
+          }
         },
 
         findByAccountNumber: async (
