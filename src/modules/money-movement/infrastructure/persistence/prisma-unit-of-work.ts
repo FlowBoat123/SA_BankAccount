@@ -1,8 +1,9 @@
 import { Injectable, Optional } from "@nestjs/common";
+import { ConfigService } from "@nestjs/config";
 import { performance } from "node:perf_hooks";
 import { MoneyMovementTelemetry } from "@src/common/observability/money-movement-telemetry";
 import { Prisma } from "@prisma/client";
-import type { FinancialTransaction } from "@prisma/client";
+import type { FinancialTransaction, Transfer } from "@prisma/client";
 import { PrismaService } from "@src/infrastructure/prisma";
 import { TransactionBusyError } from "../../domain/errors";
 import {
@@ -10,10 +11,12 @@ import {
   CreateTransactionEntryInput,
   CreateTransferInput,
   MoneyMovementTransactionContext,
+  PostTransferInput,
   TransactionEntryRecord,
   TransferRecord,
   UnitOfWorkPort,
 } from "../../application/ports/unit-of-work.port";
+import { postTransfer } from "./post-transfer";
 
 
 type PrismaTx = Prisma.TransactionClient;
@@ -46,10 +49,16 @@ interface RawAccountLockRow {
 
 @Injectable()
 export class PrismaUnitOfWork implements UnitOfWorkPort {
+  /** TRANSFER_COMPACT_WRITE=on; without a config (tests) transfers use batch writes. */
+  private readonly compactWrite: boolean;
+
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly telemetry: MoneyMovementTelemetry = new MoneyMovementTelemetry(),
-  ) {}
+    @Optional() config?: ConfigService,
+  ) {
+    this.compactWrite = config?.get<string>("TRANSFER_COMPACT_WRITE") === "on";
+  }
 
   async execute<T>(
     work: (ctx: MoneyMovementTransactionContext) => Promise<T>,
@@ -184,12 +193,12 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
           const values = balances.map(({ accountId, balance }) =>
             Prisma.sql`(${accountId}::text, ${balance}::numeric)`,
           );
-          const updated = await tx.$executeRaw(Prisma.sql`
+          const updated = await this.measureWrite(() => tx.$executeRaw(Prisma.sql`
             UPDATE bank_accounts AS a
             SET current_balance = b.balance, updated_at = CURRENT_TIMESTAMP
             FROM (VALUES ${Prisma.join(values)}) AS b(id, balance)
             WHERE a.id = b.id
-          `);
+          `));
           if (updated !== balances.length) {
             throw new Error(`Expected to update ${balances.length} accounts, updated ${updated}`);
           }
@@ -210,7 +219,7 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
         createMany: async (inputs: CreateTransactionEntryInput[]): Promise<void> => {
           if (inputs.length === 0) return;
           // No skipDuplicates: a constraint failure must reject the batch and roll back the money.
-          await tx.financialTransaction.createMany({
+          await this.measureWrite(() => tx.financialTransaction.createMany({
             data: inputs.map((input) => ({
               accountId: input.accountId,
               transferId: input.transferId ?? null,
@@ -221,7 +230,7 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
               description: input.description ?? null,
               idempotencyKey: input.idempotencyKey ?? null,
             })),
-          });
+          }));
         },
 
         create: async (
@@ -244,6 +253,11 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
       },
 
       transfers: {
+        // Left undefined in batch mode so the use case takes the Step 02 path.
+        post: this.compactWrite
+          ? (input: PostTransferInput) => this.measureWrite(() => postTransfer(tx, input))
+          : undefined,
+
         findBySourceAndIdempotencyKey: async (
           sourceAccountId: string,
           idempotencyKey: string,
@@ -256,11 +270,11 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
               },
             },
           });
-          return record ? (record as unknown as TransferRecord) : null;
+          return record ? this.toTransferRecord(record) : null;
         },
 
         create: async (input: CreateTransferInput): Promise<TransferRecord> => {
-          const record = await tx.transfer.create({
+          const record = await this.measureWrite(() => tx.transfer.create({
             data: {
               sourceAccountId: input.sourceAccountId,
               destinationAccountId: input.destinationAccountId,
@@ -269,10 +283,36 @@ export class PrismaUnitOfWork implements UnitOfWorkPort {
               description: input.description ?? null,
               idempotencyKey: input.idempotencyKey,
             },
-          });
-          return record as unknown as TransferRecord;
+          }));
+          return this.toTransferRecord(record);
         },
       },
+    };
+  }
+
+  /** Times one transfer write statement, whether it succeeds or fails. */
+  private async measureWrite<T>(write: () => Promise<T>): Promise<T> {
+    const start = performance.now();
+    try {
+      return await write();
+    } finally {
+      this.telemetry.observe("transfer_write", performance.now() - start);
+    }
+  }
+
+  private toTransferRecord(record: Transfer): TransferRecord {
+    // Same shape as postTransfer returns, so a new transfer and its replay look
+    // alike in both write modes: amount is an exact decimal string, not a Decimal.
+    return {
+      id: record.id,
+      sourceAccountId: record.sourceAccountId,
+      destinationAccountId: record.destinationAccountId,
+      initiatedByUserId: record.initiatedByUserId,
+      amount: record.amount.toString(),
+      description: record.description,
+      idempotencyKey: record.idempotencyKey,
+      status: record.status,
+      createdAt: record.createdAt,
     };
   }
 

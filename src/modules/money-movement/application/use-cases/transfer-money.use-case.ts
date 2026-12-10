@@ -94,20 +94,33 @@ export class TransferMoneyUseCase {
       }
       const newDestBalance = newDestBalanceMoney.toDecimalString();
 
-      // Both rows are locked above: write both balances in one statement.
-      await ctx.accounts.updateBalances([
-        { accountId: sourceAccount.id, balance: newSourceBalance },
-        { accountId: destAccount.id, balance: newDestBalance },
-      ]);
-
-      const transferRecord = await ctx.transfers.create({
+      const transferInput = {
         sourceAccountId: sourceAccount.id,
         destinationAccountId: destAccount.id,
         initiatedByUserId: command.initiatedByUserId,
         amount: command.amount,
         idempotencyKey: command.idempotencyKey,
         description: command.description ?? null,
-      });
+      };
+
+      // Compact mode: both rows are locked above, so one statement writes both
+      // balances, the transfer and both ledger entries.
+      if (ctx.transfers.post) {
+        const transfer = await ctx.transfers.post({
+          ...transferInput,
+          sourceBalance: newSourceBalance,
+          destinationBalance: newDestBalance,
+        });
+        return { transfer, isReplay: false };
+      }
+
+      // Batch mode: both rows are locked above: write both balances in one statement.
+      await ctx.accounts.updateBalances([
+        { accountId: sourceAccount.id, balance: newSourceBalance },
+        { accountId: destAccount.id, balance: newDestBalance },
+      ]);
+
+      const transferRecord = await ctx.transfers.create(transferInput);
 
       // Debit and credit entries are inserted together or not at all.
       await ctx.transactions.createMany([{

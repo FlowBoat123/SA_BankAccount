@@ -105,6 +105,14 @@ export interface MoneyMovementTransactionContext {
   };
 
   transfers: {
+    /**
+     * Present only when compact writes are on (TRANSFER_COMPACT_WRITE=on).
+     * Writes both balances, the transfer and both ledger entries in one
+     * statement. The caller must already hold both account locks and have
+     * checked funds. When absent, use updateBalances, create and createMany.
+     */
+    post?(input: PostTransferInput): Promise<TransferRecord>;
+
     findBySourceAndIdempotencyKey(
       sourceAccountId: string,
       idempotencyKey: string,
