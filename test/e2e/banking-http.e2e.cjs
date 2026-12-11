@@ -264,3 +264,24 @@ test('phase2 HTTP: cursor feed first, next, last pages match legacy history', as
   assert.deepEqual(feedItems.map(t => t.id), legacy.data.map(t => t.id));
   assert.deepEqual(feedItems, legacy.data);
 });
+
+test('phase2 HTTP: feed rejects missing token, foreign account, invalid params and unknown cursor', async () => {
+  const a = await open(alice, '100');
+  const endpoint = `/accounts/${a.id}/transactions/feed`;
+
+  await http(endpoint, { status: 401, code: 'UNAUTHORIZED' });
+  await http(endpoint, { token: bob.token, status: 404, code: 'ACCOUNT_NOT_FOUND' });
+
+  for (const query of [
+    'limit=0',
+    'limit=101',
+    'cursor=invalid',
+    'page=2',
+    'from=invalid',
+    'from=2026-02-01T00:00:00.000Z&to=2026-01-01T00:00:00.000Z',
+  ]) {
+    await http(`${endpoint}?${query}`, { token: alice.token, status: 400, code: 'VALIDATION_ERROR' });
+  }
+
+  await http(`${endpoint}?cursor=${randomUUID()}`, { token: alice.token, status: 400, code: 'VALIDATION_ERROR' });
+});
