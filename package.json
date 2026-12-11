@@ -58,5 +58,10 @@
     "jest": "^30.5.2",
     "ts-jest": "^29.4.12",
     "tsc-alias": "^1.9.8"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "3.22.1"
+    }
   }
 }

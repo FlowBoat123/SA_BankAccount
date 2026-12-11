@@ -18,7 +18,7 @@ services:
 
   migrate:
     build: .
-    image: sa-bankaccount:local
+    image: "${APP_IMAGE:-sa-bankaccount:local}"
     command: ["./node_modules/.bin/prisma", "migrate", "deploy"]
     environment:
       DATABASE_URL: ${DOCKER_DATABASE_URL:?Set DOCKER_DATABASE_URL in .env}
@@ -29,7 +29,7 @@ services:
 
   app:
     build: .
-    image: sa-bankaccount:local
+    image: "${APP_IMAGE:-sa-bankaccount:local}"
     init: true
     environment:
       NODE_ENV: ${NODE_ENV:-production}
