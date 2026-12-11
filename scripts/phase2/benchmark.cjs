@@ -1,9 +1,10 @@
 // Reproducible deep-history benchmark. Uses dedicated *_test DB; never truncates other data.
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { Client } = require('pg');
 const jwt = require('jsonwebtoken');
@@ -208,6 +209,37 @@ async function main() {
     await seed();
     await plans();
 
+    const serverInfo = (await db.query('SELECT version()')).rows[0].version;
+    fs.writeFileSync(
+      path.join(output, 'environment.json'),
+      JSON.stringify(
+        {
+          runId,
+          timestamp: new Date().toISOString(),
+          platform: os.platform(),
+          release: os.release(),
+          cpu: os.cpus()[0].model,
+          logicalCpus: os.cpus().length,
+          ramBytes: os.totalmem(),
+          node: process.version,
+          postgres: serverInfo,
+          location: process.env.MEASUREMENT_ENVIRONMENT || 'local',
+          baselineCommit: 'c347c921d77ba533cfacd8e180feccef720be013',
+          improvedCommit:
+            process.env.BENCHMARK_FINAL_COMMIT ||
+            execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+          rounds,
+          seconds,
+          historySizes: histories.map((h) => h.size),
+          clientTimeoutMs: 45000,
+          protocol:
+            'Closed-loop HTTP, 5 concurrent clients, zero think time, 2s warm-up, no login traffic; DB/generator/API share host. Feed omits exact total while legacy includes it.',
+        },
+        null,
+        2,
+      ),
+    );
+
     for (let round = 1; round <= rounds; round++) {
       const variants = process.env.VARIANTS
         ? process.env.VARIANTS.split(',')
@@ -236,6 +268,10 @@ async function main() {
             const metrics = await load(`http://127.0.0.1:${port}/api/v1`, scenario, seconds);
             const row = { round, variant, scenario: scenario.name, clients: scenario.clients, ...metrics };
             results.push(row);
+            fs.writeFileSync(path.join(output, 'runs.json'), JSON.stringify(results, null, 2));
+            if (Object.keys(row.errors).length) {
+              fs.writeFileSync(path.join(output, `failure-${round}-${variant}-${scenario.name}.log`), logs);
+            }
             console.log(
               JSON.stringify({ round, variant, scenario: scenario.name, rps: row.successRps, p95: row.p95, errors: row.errors }),
             );
