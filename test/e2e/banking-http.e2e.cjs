@@ -231,3 +231,36 @@ test('transfer header validation, insufficient funds and closed destination do n
   assert.equal((await http(`/accounts/${a.id}`, { token: alice.token })).data.currentBalance, '100');
   assert.equal((await http(`/accounts/${a.id}/transactions`, { token: alice.token })).pagination.total, 1);
 });
+
+test('phase2 HTTP: cursor feed first, next, last pages match legacy history', async () => {
+  const a = await open(alice, '100');
+  for (let i = 0; i < 4; i++) {
+    await http(`/accounts/${a.id}/transactions`, {
+      method: 'POST', token: alice.token, body: { type: 'CREDIT', amount: '1' }, status: 201,
+    });
+  }
+  const endpoint = `/accounts/${a.id}/transactions/feed`;
+
+  const first = (await http(`${endpoint}?limit=2`, { token: alice.token })).data;
+  assert.equal(first.items.length, 2);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextCursor, first.items[1].id);
+
+  const second = (await http(`${endpoint}?limit=2&cursor=${first.nextCursor}`, { token: alice.token })).data;
+  assert.equal(second.items.length, 2);
+  assert.equal(second.hasMore, true);
+  assert.equal(second.nextCursor, second.items[1].id);
+
+  const last = (await http(`${endpoint}?limit=2&cursor=${second.nextCursor}`, { token: alice.token })).data;
+  assert.equal(last.items.length, 1);
+  assert.equal(last.hasMore, false);
+  assert.equal(last.nextCursor, null);
+
+  const feedItems = [...first.items, ...second.items, ...last.items];
+  assert.equal(new Set(feedItems.map(t => t.id)).size, 5);
+
+  const legacy = await http(`/accounts/${a.id}/transactions?limit=20`, { token: alice.token });
+  assert.equal(legacy.pagination.total, 5);
+  assert.deepEqual(feedItems.map(t => t.id), legacy.data.map(t => t.id));
+  assert.deepEqual(feedItems, legacy.data);
+});
