@@ -1,5 +1,7 @@
-import { successResponse, errorResponse } from '@src/common/http/swagger/response.schemas';
+import { successResponse, errorResponse, objectSchema, uuidSchema } from '@src/common/http/swagger/response.schemas';
 import { transactionResponseSchema } from './dto/money-movement-response.schema';
+import { TransactionFeedQueryDto } from './dto/transaction-feed-query.dto';
+import { GetTransactionFeedUseCase } from '../../application/use-cases/get-transaction-feed.use-case';
 import { 
   Body, 
   Controller, 
@@ -32,7 +34,33 @@ export class TransactionController {
     private readonly depositMoneyUseCase: DepositMoneyUseCase,
     private readonly withdrawMoneyUseCase: WithdrawMoneyUseCase,
     private readonly getTransactionHistoryUseCase: GetTransactionHistoryUseCase,
+    private readonly getTransactionFeedUseCase: GetTransactionFeedUseCase,
   ) {}
+
+  @Get(':accountId/transactions/feed')
+  @ApiOperation({ summary: 'Browse history using an indexed cursor (no OFFSET or total count)' })
+  @ApiParam({ name: 'accountId', description: 'UUID of the bank account', format: 'uuid' })
+  @ApiResponse(successResponse(200, 'History page, with a cursor for the next page', objectSchema({
+    items: { type: 'array', items: transactionResponseSchema },
+    nextCursor: { ...uuidSchema, nullable: true },
+    hasMore: { type: 'boolean' },
+  })))
+  @ApiResponse(errorResponse(404, 'ACCOUNT_NOT_FOUND: account is not owned by authenticated user'))
+  async getTransactionFeed(
+    @Param('accountId', new ParseUUIDPipe({ version: '4' })) accountId: string,
+    @Query() query: TransactionFeedQueryDto,
+    @CurrentUser() user: AccessTokenPayload,
+  ) {
+    return this.getTransactionFeedUseCase.execute({
+      accountId,
+      userId: user.sub,
+      limit: query.limit ?? 20,
+      cursor: query.cursor,
+      type: query.type,
+      from: query.from ? new Date(query.from) : undefined,
+      to: query.to ? new Date(query.to) : undefined,
+    });
+  }
 
   @ApiOperation({ summary: 'Create a deposit or withdrawal transaction (UC-05, UC-06)' })
   @ApiResponse(successResponse(201, 'Transaction executed successfully', transactionResponseSchema))
