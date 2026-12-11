@@ -1,7 +1,13 @@
-// TransferAdmission from dist with a fake config; no database. Run after npm run build.
+// Run after npm run build. TransferAdmission with a fake config first, then the
+// environment rules, then HTTP through the real app and PostgreSQL (migrated).
 require('reflect-metadata');
+require('dotenv').config({ quiet: true });
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { request: httpRequest } = require('node:http');
+const { randomUUID } = require('node:crypto');
+const { Client } = require('pg');
+const jwt = require('jsonwebtoken');
 const { TransferAdmission } = require('../../dist/modules/money-movement/infrastructure/transfer-admission');
 const { MoneyMovementTelemetry } = require('../../dist/common/observability/money-movement-telemetry');
 const { TransferOverloadedError } = require('../../dist/modules/money-movement/domain/errors');
@@ -273,4 +279,141 @@ test('a disconnect after the transfer started does not interrupt it', async () =
   assert.equal(await running, 'committed');
   assert.equal(await gate.run('A', 'X', async () => 'free'), 'free');
   assert.deepEqual(telemetry.snapshot().counters, { queue_admitted: 2 });
+});
+
+test('environment: admission defaults to off, 8 running, 128 queued, 3000 ms, and rejects values out of range', () => {
+  const { validateEnv } = require('../../dist/common/config/env.schema');
+  const required = { DATABASE_URL: 'postgresql://user@localhost/env_test', JWT_ACCESS_SECRET: 'env-test' };
+  const read = env => [env.TRANSFER_ADMISSION, env.TRANSFER_ACTIVE_LIMIT, env.TRANSFER_QUEUE_LIMIT, env.TRANSFER_QUEUE_WAIT_MS];
+  assert.deepEqual(read(validateEnv(required)), ['off', 8, 128, 3000]);
+  assert.deepEqual(read(validateEnv({
+    ...required, TRANSFER_ADMISSION: 'account', TRANSFER_ACTIVE_LIMIT: '4',
+    TRANSFER_QUEUE_LIMIT: '0', TRANSFER_QUEUE_WAIT_MS: '250',
+  })), ['account', 4, 0, 250]);
+  for (const [name, value] of [
+    ['TRANSFER_ADMISSION', 'queue'],
+    ['TRANSFER_ACTIVE_LIMIT', '0'], ['TRANSFER_ACTIVE_LIMIT', '101'], ['TRANSFER_ACTIVE_LIMIT', '2.5'],
+    ['TRANSFER_QUEUE_LIMIT', '-1'], ['TRANSFER_QUEUE_LIMIT', '1025'],
+    ['TRANSFER_QUEUE_WAIT_MS', '0'], ['TRANSFER_QUEUE_WAIT_MS', '15001'],
+  ]) {
+    assert.throws(() => validateEnv({ ...required, [name]: value }), new RegExp(`${name}:`), `${name}=${value}`);
+  }
+});
+
+test('HTTP: a full queue answers 503 TRANSFER_OVERLOADED without writing, and a client that disconnects leaves the queue', { timeout: 60000 }, async () => {
+  const url = process.env.E2E_DATABASE_URL || process.env.DATABASE_URL;
+  if (!url || !decodeURIComponent(new URL(url).pathname.slice(1)).endsWith('_test')) {
+    throw new Error('Set E2E_DATABASE_URL to a dedicated PostgreSQL database ending in _test');
+  }
+  const secret = `admission-test-${randomUUID()}`;
+  Object.assign(process.env, {
+    DATABASE_URL: url, NODE_ENV: 'test', JWT_ACCESS_SECRET: secret, JWT_ACCESS_TTL: '15m',
+    TRANSFER_ADMISSION: 'global', TRANSFER_ACTIVE_LIMIT: '1', TRANSFER_QUEUE_LIMIT: '1', TRANSFER_QUEUE_WAIT_MS: '10000',
+  });
+  // AppModule reads and validates the environment when it is first loaded.
+  const { createApplication } = require('../../dist/bootstrap');
+
+  const db = new Client({ connectionString: url, connectionTimeoutMillis: 5000 });
+  const locker = new Client({ connectionString: url, connectionTimeoutMillis: 5000 });
+  const userId = randomUUID(), sourceId = randomUUID(), destinationId = randomUUID();
+  const destinationNumber = `Q${destinationId.slice(0, 16)}`;
+  let app, connected = false, lockerConnected = false, holdingLock = false;
+  try {
+    await db.connect(); connected = true;
+    await db.query("INSERT INTO users(user_id,email,full_name,password_hash,updated_at) VALUES($1,$2,'Admission test','unused',now())",
+      [userId, `admission-${userId}@example.test`]);
+    for (const [id, number, balance] of [[sourceId, `P${sourceId.slice(0, 16)}`, 1000], [destinationId, destinationNumber, 0]]) {
+      await db.query("INSERT INTO bank_accounts(id,user_id,account_number,account_name,account_type,current_balance,updated_at) VALUES($1,$2,$3,'Admission test','PAYMENT',$4,now())",
+        [id, userId, number, balance]);
+    }
+    app = await createApplication();
+    await app.listen(0, '127.0.0.1');
+    const endpoint = `${await app.getUrl()}/api/v1/transfers`;
+    const telemetry = app.get(MoneyMovementTelemetry);
+    const admission = app.get(TransferAdmission);
+    // Record every call the controller makes, with the signal it passes.
+    const signals = [];
+    const run = admission.run.bind(admission);
+    admission.run = (source, recipient, work, signal) => {
+      signals.push(signal);
+      return run(source, recipient, work, signal);
+    };
+    const until = async (condition, what) => {
+      const deadline = Date.now() + 10000;
+      while (!condition()) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    };
+    const token = jwt.sign({ sub: userId }, secret, { expiresIn: '15m' });
+    const body = JSON.stringify({ sourceAccountId: sourceId, destinationAccountNumber: destinationNumber, amount: '10' });
+    const headers = key => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'Idempotency-Key': key });
+    const transfer = async key => {
+      const response = await fetch(endpoint, { method: 'POST', headers: headers(key), body, signal: AbortSignal.timeout(15000) });
+      return { status: response.status, envelope: await response.json() };
+    };
+    const [firstKey, droppedKey, rejectedKey] = ['first', 'dropped', 'rejected'].map(name => `admission-${name}-${randomUUID()}`);
+
+    // Hold the source row so the first transfer keeps the only slot.
+    await locker.connect(); lockerConnected = true;
+    await locker.query('BEGIN'); holdingLock = true;
+    await locker.query('SELECT id FROM bank_accounts WHERE id = $1 FOR UPDATE', [sourceId]);
+    telemetry.reset();
+    const first = transfer(firstKey);
+    await until(() => signals.length === 1, 'the first transfer to start');
+
+    // The second request takes the only queue place; its client will disconnect.
+    const dropped = httpRequest(endpoint, {
+      method: 'POST', headers: { ...headers(droppedKey), 'Content-Length': Buffer.byteLength(body) },
+    });
+    // destroy() may emit 'socket hang up'; only 'close' matters here.
+    dropped.on('error', () => {});
+    const droppedClosed = new Promise(resolve => dropped.once('close', resolve));
+    dropped.end(body);
+    await until(() => signals.length === 2, 'the second transfer to be queued');
+
+    const overloaded = await transfer(rejectedKey);
+    assert.equal(overloaded.status, 503, JSON.stringify(overloaded.envelope));
+    assert.equal(overloaded.envelope.success, false);
+    assert.equal(overloaded.envelope.error.code, 'TRANSFER_OVERLOADED');
+
+    dropped.destroy();
+    await droppedClosed;
+    await until(() => signals[1].aborted, 'the disconnect to abort the queued request');
+    await until(() => telemetry.snapshot().counters.queue_cancelled === 1, 'the queued request to leave');
+
+    await locker.query('ROLLBACK'); holdingLock = false;
+    const created = await first;
+    assert.equal(created.status, 201, JSON.stringify(created.envelope));
+    // The 503 wrote nothing, so the same key now creates the transfer.
+    const retried = await transfer(rejectedKey);
+    assert.equal(retried.status, 201, JSON.stringify(retried.envelope));
+
+    const stored = await db.query('SELECT idempotency_key AS key FROM transfers WHERE initiated_by_user_id = $1', [userId]);
+    assert.deepEqual(stored.rows.map(row => row.key).sort(), [firstKey, rejectedKey].sort());
+    const balances = await db.query('SELECT id, current_balance::text AS balance FROM bank_accounts WHERE id = ANY($1::text[])', [[sourceId, destinationId]]);
+    assert.deepEqual(Object.fromEntries(balances.rows.map(row => [row.id, row.balance])), { [sourceId]: '980', [destinationId]: '20' });
+    const entries = await db.query('SELECT count(*)::int AS n FROM financial_transactions WHERE account_id = ANY($1::text[])', [[sourceId, destinationId]]);
+    assert.equal(entries.rows[0].n, 4);
+    const { counters } = telemetry.snapshot();
+    assert.deepEqual(
+      [counters.queue_admitted, counters.queue_full, counters.queue_cancelled, counters.queue_timeout],
+      [2, 1, 1, undefined],
+    );
+  } finally {
+    if (holdingLock) await locker.query('ROLLBACK');
+    if (lockerConnected) await locker.end();
+    if (app) await app.close();
+    if (connected) {
+      try {
+        await db.query('BEGIN');
+        await db.query('DELETE FROM financial_transactions WHERE account_id = ANY($1::text[])', [[sourceId, destinationId]]);
+        await db.query('DELETE FROM transfers WHERE initiated_by_user_id = $1', [userId]);
+        await db.query('DELETE FROM bank_accounts WHERE user_id = $1', [userId]);
+        await db.query('DELETE FROM users WHERE user_id = $1', [userId]);
+        await db.query('COMMIT');
+      } catch (error) { await db.query('ROLLBACK'); throw error; }
+      finally { await db.end(); }
+    } else await db.end();
+  }
 });
