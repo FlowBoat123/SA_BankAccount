@@ -17,6 +17,7 @@ if (!url || !decodeURIComponent(new URL(url).pathname.slice(1)).endsWith('_test'
 const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: url }) });
 const db = new Client({ connectionString: url });
 const userId = randomUUID();
+const stranger = randomUUID();
 const ids = Array.from({ length: 2 }, () => randomUUID());
 const numbers = ids.map((_, i) => `P2${userId.slice(0, 8)}${i}`);
 let feed;
@@ -93,4 +94,82 @@ test('cursor visits every row once: tied timestamps and microseconds, final page
     hasMore: false,
     nextCursor: null,
   });
+});
+
+test('cursor enforces ownership, account/filter scope and valid date interval', async () => {
+  await seedHistory();
+  const first = await feed.execute({ accountId: ids[0], userId, limit: 2, type: 'CREDIT' });
+  const next = await feed.execute({
+    accountId: ids[0],
+    userId,
+    limit: 2,
+    type: 'CREDIT',
+    cursor: first.nextCursor,
+  });
+  assert.ok(next.items.every((t) => t.transactionType === 'CREDIT'));
+
+  await assert.rejects(
+    feed.execute({ accountId: ids[0], userId: stranger, limit: 2 }),
+    (e) => e.errorCode === 'ACCOUNT_NOT_FOUND',
+  );
+  await assert.rejects(
+    feed.execute({ accountId: ids[1], userId, limit: 2, cursor: first.nextCursor }),
+    (e) => e.errorCode === 'VALIDATION_ERROR',
+  );
+  await assert.rejects(
+    feed.execute({ accountId: ids[0], userId, limit: 2, type: 'DEBIT', cursor: first.nextCursor }),
+    (e) => e.errorCode === 'VALIDATION_ERROR',
+  );
+  await assert.rejects(
+    feed.execute({
+      accountId: ids[0],
+      userId,
+      limit: 2,
+      from: new Date('2026-02-01'),
+      cursor: first.nextCursor,
+    }),
+    (e) => e.errorCode === 'VALIDATION_ERROR',
+  );
+  await assert.rejects(
+    feed.execute({
+      accountId: ids[0],
+      userId,
+      limit: 2,
+      from: new Date('2026-02-01'),
+      to: new Date('2026-01-01'),
+    }),
+    (e) => e.errorCode === 'VALIDATION_ERROR',
+  );
+
+  const filtered = await feed.execute({
+    accountId: ids[0],
+    userId,
+    limit: 20,
+    from: new Date('2026-02-01'),
+  });
+  assert.deepEqual(filtered, { items: [], hasMore: false, nextCursor: null });
+});
+
+test('new latest entry between pages does not shift or duplicate the next page', async () => {
+  await seedHistory();
+  const first = await feed.execute({ accountId: ids[0], userId, limit: 3 });
+  const expected = (
+    await db.query(
+      'SELECT id FROM financial_transactions WHERE account_id = $1 ORDER BY created_at DESC, id DESC OFFSET 3 LIMIT 3',
+      [ids[0]],
+    )
+  ).rows.map((r) => r.id);
+
+  await db.query(
+    "INSERT INTO financial_transactions(id, account_id, transaction_type, reference_type, amount, balance_after) VALUES($1, $2, 'CREDIT', 'CASH_DEPOSIT', 1, 100)",
+    [randomUUID(), ids[0]],
+  );
+
+  const next = await feed.execute({
+    accountId: ids[0],
+    userId,
+    limit: 3,
+    cursor: first.nextCursor,
+  });
+  assert.deepEqual(next.items.map((r) => r.id), expected);
 });
