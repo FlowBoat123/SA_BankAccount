@@ -1,11 +1,17 @@
 import { Injectable } from '@nestjs/common';
 
-const COUNTERS = ['attempts', 'committed', 'rejected', 'retries', 'retry_exhausted'] as const;
+const COUNTERS = [
+  'attempts', 'committed', 'rejected', 'retries', 'retry_exhausted',
+  // Transfer admission outcomes, one per request while admission is enabled.
+  'queue_admitted', 'queue_full',
+] as const;
 const TIMINGS = [
   'transaction_start', 'transaction_callback', 'transaction_finish',
   'transaction_attempt', 'account_lock_query',
   // One observation per transfer write statement: three in batch mode, one compact.
   'transfer_write',
+  // Time a transfer spent in the admission queue (0 when it started at once).
+  'transfer_queue_wait',
 ] as const;
 const COUNTER_NAMES = new Set<string>(COUNTERS);
 const TIMING_NAMES = new Set<string>(TIMINGS);
