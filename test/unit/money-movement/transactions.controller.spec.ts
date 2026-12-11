@@ -1,5 +1,6 @@
 import type { Response } from 'express';
 import { DepositMoneyUseCase } from '@src/modules/money-movement/application/use-cases/deposit-money.use-case';
+import { GetTransactionFeedUseCase } from '@src/modules/money-movement/application/use-cases/get-transaction-feed.use-case';
 import type { GetTransactionHistoryUseCase } from '@src/modules/money-movement/application/use-cases/get-transaction-history.use-case';
 import { WithdrawMoneyUseCase } from '@src/modules/money-movement/application/use-cases/withdraw-money.use-case';
 import { TransactionController } from '@src/modules/money-movement/presentation/http/transactions.controller';
@@ -34,6 +35,10 @@ describe.each([
       new DepositMoneyUseCase(uow),
       new WithdrawMoneyUseCase(uow),
       { execute: jest.fn() } as unknown as GetTransactionHistoryUseCase,
+      new GetTransactionFeedUseCase({
+        findAccountOwner: jest.fn(),
+        findTransactionFeed: jest.fn(),
+      }),
     );
     response = { status: jest.fn().mockReturnThis() };
     res = response as unknown as Response;
