@@ -47,3 +47,12 @@ export class IdempotencyKeyReusedError extends AppError {
     super(message);
   }
 }
+
+export class TransactionBusyError extends AppError {
+  readonly errorCode = 'TRANSACTION_BUSY';
+  readonly httpStatus = 503;
+
+  constructor(message = 'Transaction was rolled back and is still busy after one retry; retry later with the same request') {
+    super(message);
+  }
+}

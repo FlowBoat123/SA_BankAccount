@@ -6,14 +6,16 @@ import {
   Body, 
   Controller, 
   Get, 
-  HttpCode, 
+  Headers,
   HttpStatus, 
   Param, 
   Post, 
   Query,
-  ParseUUIDPipe 
+  ParseUUIDPipe,
+  Res,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags, ApiParam } from '@nestjs/swagger';
+import type { Response } from 'express';
+import { ApiBearerAuth, ApiHeader, ApiOperation, ApiResponse, ApiTags, ApiParam } from '@nestjs/swagger';
 import { Paginated } from '../../../../common/http/interceptors/response-envelope.interceptor';
 import { CurrentUser } from '../../../../common/security/decorators';
 import { AccessTokenPayload } from '../../../../common/security/ports';
@@ -63,33 +65,40 @@ export class TransactionController {
   }
 
   @ApiOperation({ summary: 'Create a deposit or withdrawal transaction (UC-05, UC-06)' })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description: 'Khóa tùy chọn theo tài khoản, dài 16–128 ký tự sau khi trim. Gửi từ lần đầu và dùng lại cùng khóa, loại giao dịch, số tiền và mô tả để nhận kết quả cũ. Không gửi khóa thì mỗi lần gọi là một giao dịch mới.',
+    schema: { type: 'string', minLength: 16, maxLength: 128, example: 'cash-demo-key-2026-001' },
+  })
   @ApiResponse(successResponse(201, 'Transaction executed successfully', transactionResponseSchema))
-  @ApiResponse(errorResponse(400, 'VALIDATION_ERROR: Invalid amount or transaction type'))
+  @ApiResponse(successResponse(200, 'Replay of an existing cash transaction with the same Idempotency-Key and content', transactionResponseSchema))
+  @ApiResponse(errorResponse(400, 'VALIDATION_ERROR: Invalid amount, transaction type or Idempotency-Key'))
   @ApiResponse(errorResponse(404, 'ACCOUNT_NOT_FOUND: Account not found or not owned by user'))
-  @ApiResponse(errorResponse(409, 'INSUFFICIENT_FUNDS hoặc ACCOUNT_NOT_ACTIVE'))
+  @ApiResponse(errorResponse(409, 'INSUFFICIENT_FUNDS, ACCOUNT_NOT_ACTIVE hoặc IDEMPOTENCY_KEY_REUSED khi cùng khóa nhưng khác nội dung'))
+  @ApiResponse(errorResponse(503, 'TRANSACTION_BUSY: transaction đã rollback và vẫn bận sau một lần thử lại. Nếu đã gửi Idempotency-Key từ lần đầu, gửi lại cùng khóa và nội dung.'))
   @ApiParam({ name: 'accountId', description: 'UUID of the bank account', format: 'uuid' })
   @Post(':accountId/transactions')
-  @HttpCode(HttpStatus.CREATED)
   async createTransaction(
     @Param('accountId', new ParseUUIDPipe({ version: '4' })) accountId: string,  
     @Body() dto: CreateTransactionDto,
     @CurrentUser() user: AccessTokenPayload,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Res({ passthrough: true }) res: Response,
   ) {
-    if (dto.type === TransactionTypeDto.CREDIT) {
-      return this.depositMoneyUseCase.execute({
-        accountId: accountId,
-        userId: user.sub, 
-        amount: dto.amount,
-        description: dto.description,
-      });
-    } else {
-      return this.withdrawMoneyUseCase.execute({
-        accountId: accountId,
-        userId: user.sub,
-        amount: dto.amount,
-        description: dto.description,
-      });
-    }
+    const useCase = dto.type === TransactionTypeDto.CREDIT
+      ? this.depositMoneyUseCase
+      : this.withdrawMoneyUseCase;
+    const result = await useCase.executeWithResult({
+      accountId,
+      userId: user.sub,
+      amount: dto.amount,
+      description: dto.description,
+      idempotencyKey,
+    });
+
+    res.status(result.isReplay ? HttpStatus.OK : HttpStatus.CREATED);
+    return result.transaction;
   }
 
   @ApiOperation({ summary: 'Get paginated transaction history with filters (UC-06)' })
