@@ -11,6 +11,7 @@ function setup(overrides) {
     TRANSFER_ADMISSION: 'global',
     TRANSFER_ACTIVE_LIMIT: 1,
     TRANSFER_QUEUE_LIMIT: 1,
+    TRANSFER_QUEUE_WAIT_MS: 10000,
     ...overrides,
   };
   const config = {
@@ -196,4 +197,80 @@ test('account mode still applies the active limit and the queue limit to indepen
   held.holds[2].resolve(2);
   assert.deepEqual(await Promise.all(held.results), [0, 1, 2]);
   assert.equal(held.maxRunning(), 2);
+});
+
+test('a transfer queued longer than TRANSFER_QUEUE_WAIT_MS fails with 503, never runs and frees its place', async () => {
+  const { gate, telemetry } = setup({ TRANSFER_ACTIVE_LIMIT: 1, TRANSFER_QUEUE_LIMIT: 1, TRANSFER_QUEUE_WAIT_MS: 50 });
+  const hold = Promise.withResolvers();
+  const first = gate.run('A', 'X', () => hold.promise);
+  const queuedAt = performance.now();
+  const expired = assert.rejects(gate.run('B', 'Y', async () => assert.fail('expired work must not run')), overloaded);
+  // While it waits, the queue is full.
+  await assert.rejects(gate.run('C', 'Z', async () => assert.fail('rejected work must not run')), overloaded);
+  await expired;
+  assert.ok(performance.now() - queuedAt >= 45, 'rejected before the wait limit');
+  // Its place is free again although the first transfer is still running.
+  const next = gate.run('D', 'W', async () => 'next');
+  hold.resolve('first');
+  assert.equal(await first, 'first');
+  assert.equal(await next, 'next');
+  const { counters, timings } = telemetry.snapshot();
+  assert.deepEqual(counters, { queue_admitted: 2, queue_full: 1, queue_timeout: 1 });
+  assert.equal(timings.transfer_queue_wait.count, 4);
+  assert.ok(timings.transfer_queue_wait.maxMs >= 45);
+});
+
+test('a client that disconnects while queued leaves at once, its work never runs and its place is reused', async () => {
+  const { gate, telemetry } = setup({ TRANSFER_ACTIVE_LIMIT: 1, TRANSFER_QUEUE_LIMIT: 1 });
+  const hold = Promise.withResolvers();
+  const first = gate.run('A', 'X', () => hold.promise);
+  const client = new AbortController();
+  const cancelled = gate.run('A', 'X', async () => assert.fail('cancelled work must not run'), client.signal);
+  client.abort(new Error('client disconnected'));
+  await assert.rejects(cancelled, /client disconnected/);
+  const next = gate.run('B', 'Y', async () => 'next');
+  hold.resolve('first');
+  assert.equal(await first, 'first');
+  assert.equal(await next, 'next');
+  assert.deepEqual(telemetry.snapshot().counters, { queue_admitted: 2, queue_cancelled: 1 });
+});
+
+test('account mode: a waiter that leaves no longer keeps later transfers on its accounts waiting', async () => {
+  const { gate } = setup({ TRANSFER_ADMISSION: 'account', TRANSFER_ACTIVE_LIMIT: 2, TRANSFER_QUEUE_LIMIT: 10 });
+  const hold = Promise.withResolvers();
+  const first = gate.run('A', 'X', () => hold.promise);
+  const client = new AbortController();
+  // Waits for A; C->Y then waits behind it because both send to Y.
+  const cancelled = gate.run('A', 'Y', async () => assert.fail('cancelled work must not run'), client.signal);
+  let started = false;
+  const behind = gate.run('C', 'Y', async () => { started = true; return 'behind'; });
+  await settle();
+  assert.equal(started, false);
+  client.abort(new Error('client disconnected'));
+  await assert.rejects(cancelled, /client disconnected/);
+  assert.equal(await behind, 'behind', 'started without waiting for A to be released');
+  hold.resolve('first');
+  assert.equal(await first, 'first');
+});
+
+test('an already aborted signal is rejected before admission and the work never runs', async () => {
+  const { gate, telemetry } = setup({ TRANSFER_ACTIVE_LIMIT: 1, TRANSFER_QUEUE_LIMIT: 1 });
+  const client = new AbortController();
+  client.abort(new Error('client disconnected'));
+  await assert.rejects(gate.run('A', 'X', async () => assert.fail('must not run'), client.signal), /client disconnected/);
+  assert.equal(await gate.run('A', 'X', async () => 'free'), 'free');
+  assert.deepEqual(telemetry.snapshot().counters, { queue_admitted: 1 });
+});
+
+test('a disconnect after the transfer started does not interrupt it', async () => {
+  const { gate, telemetry } = setup({ TRANSFER_ACTIVE_LIMIT: 1, TRANSFER_QUEUE_LIMIT: 1 });
+  const hold = Promise.withResolvers();
+  const client = new AbortController();
+  const running = gate.run('A', 'X', () => hold.promise, client.signal);
+  await settle();
+  client.abort(new Error('client disconnected'));
+  hold.resolve('committed');
+  assert.equal(await running, 'committed');
+  assert.equal(await gate.run('A', 'X', async () => 'free'), 'free');
+  assert.deepEqual(telemetry.snapshot().counters, { queue_admitted: 2 });
 });

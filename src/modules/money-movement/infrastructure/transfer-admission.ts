@@ -19,9 +19,10 @@ interface Waiter {
  *
  * - off: no limit; row locks in PostgreSQL alone order the transfers.
  * - global: at most TRANSFER_ACTIVE_LIMIT transfers run and up to
- *   TRANSFER_QUEUE_LIMIT more wait in arrival order. When the queue is full a
- *   request fails at once with TransferOverloadedError and never reaches the
- *   database, so the client can retry with the same Idempotency-Key.
+ *   TRANSFER_QUEUE_LIMIT more wait in arrival order, each for at most
+ *   TRANSFER_QUEUE_WAIT_MS. A request that finds the queue full, or waits too
+ *   long, fails with TransferOverloadedError and never reaches the database,
+ *   so the client can retry with the same Idempotency-Key.
  * - account: the same limits, and a transfer also waits while an earlier one
  *   with the same source account ID or the same recipient account number is
  *   running or queued, so those keep their order. A transfer that shares no
@@ -33,6 +34,11 @@ interface Waiter {
  * first would cost a query before admission. Money stays correct either way,
  * since the row locks in PostgreSQL still order those transfers.
  *
+ * A queued request whose signal aborts (the client disconnected) leaves the
+ * queue at once. A transfer that has started is never interrupted: it commits
+ * or rolls back as usual, and the client reads the result by sending the same
+ * Idempotency-Key again.
+ *
  * Limits are per process. Row locks still protect the balances; admission only
  * bounds the load.
  */
@@ -41,6 +47,7 @@ export class TransferAdmission {
   private readonly mode: TransferAdmissionMode;
   private readonly activeLimit: number;
   private readonly queueLimit: number;
+  private readonly waitMs: number;
   private readonly queue: Waiter[] = [];
   /** Keys of the transfers that are running (account mode). */
   private readonly held = new Set<string>();
@@ -50,19 +57,25 @@ export class TransferAdmission {
     this.mode = config.getOrThrow('TRANSFER_ADMISSION');
     this.activeLimit = config.getOrThrow('TRANSFER_ACTIVE_LIMIT');
     this.queueLimit = config.getOrThrow('TRANSFER_QUEUE_LIMIT');
+    this.waitMs = config.getOrThrow('TRANSFER_QUEUE_WAIT_MS');
   }
 
-  /** Runs work once a slot is free (and, in account mode, its accounts). */
+  /**
+   * Runs work once a slot is free (and, in account mode, its accounts). If
+   * signal aborts before that, rejects with signal.reason and never runs work.
+   */
   async run<T>(
     sourceAccountId: string,
     destinationAccountNumber: string,
     work: () => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
     if (this.mode === 'off') return work();
+    signal?.throwIfAborted();
     const keys = this.mode === 'account'
       ? [`source:${sourceAccountId}`, `recipient:${destinationAccountNumber}`]
       : [];
-    await this.acquire(keys);
+    await this.acquire(keys, signal);
     try {
       return await work();
     } finally {
@@ -70,7 +83,7 @@ export class TransferAdmission {
     }
   }
 
-  private acquire(keys: readonly string[]): Promise<void> {
+  private acquire(keys: readonly string[], signal?: AbortSignal): Promise<void> {
     const enqueuedAt = performance.now();
     if (this.canStartNow(keys)) {
       this.start(keys, enqueuedAt);
@@ -81,14 +94,34 @@ export class TransferAdmission {
       this.telemetry.observe('transfer_queue_wait', 0);
       return Promise.reject(new TransferOverloadedError());
     }
-    return new Promise<void>(resolve => {
-      this.queue.push({
+    return new Promise<void>((resolve, reject) => {
+      const waiter: Waiter = {
         keys,
         admit: () => {
+          stopWaiting();
           this.start(keys, enqueuedAt);
           resolve();
         },
-      });
+      };
+      const leave = (outcome: 'queue_timeout' | 'queue_cancelled', error: unknown) => {
+        const index = this.queue.indexOf(waiter);
+        if (index < 0) return; // already admitted
+        this.queue.splice(index, 1);
+        stopWaiting();
+        this.telemetry.increment(outcome);
+        this.telemetry.observe('transfer_queue_wait', performance.now() - enqueuedAt);
+        reject(error);
+        // In account mode this waiter may have kept later ones waiting.
+        this.admitWaiting();
+      };
+      const onAbort = () => leave('queue_cancelled', signal!.reason);
+      const timer = setTimeout(() => leave('queue_timeout', new TransferOverloadedError()), this.waitMs);
+      const stopWaiting = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      this.queue.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 
