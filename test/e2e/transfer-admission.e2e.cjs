@@ -121,3 +121,79 @@ test('a transfer that fails still frees its slot for the next queued transfer', 
   assert.equal(await next, 'next');
   assert.equal(await gate.run('C', 'Z', async () => 'free'), 'free');
 });
+
+test('account mode keeps the order of transfers on a shared source or recipient and runs independent ones at once', async () => {
+  const { gate } = setup({ TRANSFER_ADMISSION: 'account', TRANSFER_ACTIVE_LIMIT: 4, TRANSFER_QUEUE_LIMIT: 10 });
+  const pairs = [
+    ['A', 'X'], // 0 starts
+    ['A', 'Y'], // 1 same source as 0: waits
+    ['B', 'X'], // 2 same recipient as 0: waits
+    ['C', 'Z'], // 3 independent: starts although 1 and 2 are queued
+    ['B', 'Y'], // 4 shares B with 2 and Y with 1: must not pass them
+  ];
+  const held = heldTransfers(gate, pairs.length, i => pairs[i]);
+  await settle();
+  assert.deepEqual(held.started, [0, 3]);
+  held.holds[0].resolve(0);
+  await settle();
+  assert.deepEqual(held.started, [0, 3, 1, 2]);
+  held.holds[1].resolve(1);
+  await settle();
+  assert.deepEqual(held.started, [0, 3, 1, 2], 'B is still held by transfer 2');
+  held.holds[2].resolve(2);
+  await settle();
+  assert.deepEqual(held.started, [0, 3, 1, 2, 4]);
+  held.holds[3].resolve(3);
+  held.holds[4].resolve(4);
+  assert.deepEqual(await Promise.all(held.results), [0, 1, 2, 3, 4]);
+  assert.equal(held.maxRunning(), 3);
+});
+
+test('account mode lets a queued transfer pass an earlier one only when they share no account', async () => {
+  const { gate, telemetry } = setup({ TRANSFER_ADMISSION: 'account', TRANSFER_ACTIVE_LIMIT: 3, TRANSFER_QUEUE_LIMIT: 10 });
+  const pairs = [
+    ['A', 'X'], // 0 starts
+    ['B', 'W'], // 1 starts
+    ['E', 'V'], // 2 starts; all three slots are taken
+    ['A', 'Y'], // 3 waits for A
+    ['D', 'Y'], // 4 shares recipient Y with 3, so it stays behind 3
+    ['C', 'Z'], // 5 waits only for a slot
+  ];
+  const held = heldTransfers(gate, pairs.length, i => pairs[i]);
+  await settle();
+  assert.deepEqual(held.started, [0, 1, 2]);
+  // A slot frees up while A is still held: 5 starts before 3 and 4.
+  held.holds[1].resolve(1);
+  await settle();
+  assert.deepEqual(held.started, [0, 1, 2, 5]);
+  // Another free slot is not enough for 4: Y is queued earlier by 3.
+  held.holds[2].resolve(2);
+  await settle();
+  assert.deepEqual(held.started, [0, 1, 2, 5]);
+  held.holds[0].resolve(0);
+  await settle();
+  assert.deepEqual(held.started, [0, 1, 2, 5, 3]);
+  held.holds[3].resolve(3);
+  await settle();
+  assert.deepEqual(held.started, [0, 1, 2, 5, 3, 4]);
+  held.holds[4].resolve(4);
+  held.holds[5].resolve(5);
+  assert.deepEqual(await Promise.all(held.results), [0, 1, 2, 3, 4, 5]);
+  assert.equal(held.maxRunning(), 3);
+  assert.deepEqual(telemetry.snapshot().counters, { queue_admitted: 6 });
+});
+
+test('account mode still applies the active limit and the queue limit to independent transfers', async () => {
+  const { gate } = setup({ TRANSFER_ADMISSION: 'account', TRANSFER_ACTIVE_LIMIT: 2, TRANSFER_QUEUE_LIMIT: 1 });
+  const held = heldTransfers(gate, 3, i => [`source-${i}`, `recipient-${i}`]);
+  await settle();
+  assert.deepEqual(held.started, [0, 1]);
+  await assert.rejects(gate.run('D', 'V', async () => assert.fail('rejected work must not run')), overloaded);
+  held.holds[0].resolve(0);
+  await settle();
+  assert.deepEqual(held.started, [0, 1, 2]);
+  held.holds[1].resolve(1);
+  held.holds[2].resolve(2);
+  assert.deepEqual(await Promise.all(held.results), [0, 1, 2]);
+  assert.equal(held.maxRunning(), 2);
+});

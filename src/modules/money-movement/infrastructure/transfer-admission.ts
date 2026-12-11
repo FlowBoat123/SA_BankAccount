@@ -4,9 +4,10 @@ import { performance } from 'node:perf_hooks';
 import { MoneyMovementTelemetry } from '@src/common/observability/money-movement-telemetry';
 import { TransferOverloadedError } from '../domain/errors';
 
-export type TransferAdmissionMode = 'off' | 'global';
+export type TransferAdmissionMode = 'off' | 'global' | 'account';
 
 interface Waiter {
+  keys: readonly string[];
   admit: () => void;
 }
 
@@ -21,6 +22,16 @@ interface Waiter {
  *   TRANSFER_QUEUE_LIMIT more wait in arrival order. When the queue is full a
  *   request fails at once with TransferOverloadedError and never reaches the
  *   database, so the client can retry with the same Idempotency-Key.
+ * - account: the same limits, and a transfer also waits while an earlier one
+ *   with the same source account ID or the same recipient account number is
+ *   running or queued, so those keep their order. A transfer that shares no
+ *   key with the ones ahead of it may pass them.
+ *
+ * Account keys come from the request as sent: the source ID and the recipient
+ * number. A→B and B→A therefore get different keys and do not queue behind
+ * each other although they lock the same rows; looking up the recipient's ID
+ * first would cost a query before admission. Money stays correct either way,
+ * since the row locks in PostgreSQL still order those transfers.
  *
  * Limits are per process. Row locks still protect the balances; admission only
  * bounds the load.
@@ -31,6 +42,8 @@ export class TransferAdmission {
   private readonly activeLimit: number;
   private readonly queueLimit: number;
   private readonly queue: Waiter[] = [];
+  /** Keys of the transfers that are running (account mode). */
+  private readonly held = new Set<string>();
   private active = 0;
 
   constructor(config: ConfigService, private readonly telemetry: MoneyMovementTelemetry) {
@@ -39,25 +52,28 @@ export class TransferAdmission {
     this.queueLimit = config.getOrThrow('TRANSFER_QUEUE_LIMIT');
   }
 
-  /** Runs work once a slot is free. Global mode does not look at the accounts. */
+  /** Runs work once a slot is free (and, in account mode, its accounts). */
   async run<T>(
     sourceAccountId: string,
     destinationAccountNumber: string,
     work: () => Promise<T>,
   ): Promise<T> {
     if (this.mode === 'off') return work();
-    await this.acquire();
+    const keys = this.mode === 'account'
+      ? [`source:${sourceAccountId}`, `recipient:${destinationAccountNumber}`]
+      : [];
+    await this.acquire(keys);
     try {
       return await work();
     } finally {
-      this.release();
+      this.release(keys);
     }
   }
 
-  private acquire(): Promise<void> {
+  private acquire(keys: readonly string[]): Promise<void> {
     const enqueuedAt = performance.now();
-    if (this.active < this.activeLimit) {
-      this.start(enqueuedAt);
+    if (this.canStartNow(keys)) {
+      this.start(keys, enqueuedAt);
       return Promise.resolve();
     }
     if (this.queue.length >= this.queueLimit) {
@@ -67,28 +83,51 @@ export class TransferAdmission {
     }
     return new Promise<void>(resolve => {
       this.queue.push({
+        keys,
         admit: () => {
-          this.start(enqueuedAt);
+          this.start(keys, enqueuedAt);
           resolve();
         },
       });
     });
   }
 
-  private start(enqueuedAt: number): void {
+  /** A new transfer may not pass a queued one that shares a key with it. */
+  private canStartNow(keys: readonly string[]): boolean {
+    return this.active < this.activeLimit && keys.every(key =>
+      !this.held.has(key) && !this.queue.some(waiter => waiter.keys.includes(key)));
+  }
+
+  private start(keys: readonly string[], enqueuedAt: number): void {
     this.active++;
+    for (const key of keys) this.held.add(key);
     this.telemetry.increment('queue_admitted');
     this.telemetry.observe('transfer_queue_wait', performance.now() - enqueuedAt);
   }
 
-  private release(): void {
+  private release(keys: readonly string[]): void {
     this.active--;
+    for (const key of keys) this.held.delete(key);
     this.admitWaiting();
   }
 
+  /**
+   * Starts queued transfers in order while slots are free. A transfer whose
+   * key is held, or shared with an earlier transfer that stays queued, keeps
+   * waiting; later transfers with other keys may start before it. In global
+   * mode there are no keys, so this is plain FIFO.
+   */
   private admitWaiting(): void {
-    while (this.active < this.activeLimit && this.queue.length > 0) {
-      this.queue.shift()!.admit();
+    const blocked = new Set<string>();
+    for (let i = 0; i < this.queue.length && this.active < this.activeLimit;) {
+      const waiter = this.queue[i];
+      if (waiter.keys.some(key => this.held.has(key) || blocked.has(key))) {
+        for (const key of waiter.keys) blocked.add(key);
+        i++;
+      } else {
+        this.queue.splice(i, 1);
+        waiter.admit();
+      }
     }
   }
 }
