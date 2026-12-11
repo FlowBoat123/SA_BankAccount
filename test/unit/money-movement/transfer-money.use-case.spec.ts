@@ -85,6 +85,7 @@ describe('TransferMoneyUseCase (Unit Tests)', () => {
           updateBalances: (...args) => { calls.push('updateBalances'); return ctx.accounts.updateBalances(...args); },
         },
         transactions: {
+          ...ctx.transactions,
           create: (...args) => { calls.push('create'); return ctx.transactions.create(...args); },
           createMany: (...args) => { calls.push('createMany'); return ctx.transactions.createMany(...args); },
         },
@@ -103,6 +104,36 @@ describe('TransferMoneyUseCase (Unit Tests)', () => {
     const entries = [...fakeUnitOfWork.transactionsDb.values()];
     expect(entries.map((entry) => [entry.accountId, entry.transactionType, entry.balanceAfter]).sort())
       .toEqual([['ACCOUNT_A', 'DEBIT', '49000'], ['ACCOUNT_B', 'CREDIT', '1000']]);
+  });
+
+  it('locks both accounts once and resolves the source by ID when the source sorts last', async () => {
+    fakeUnitOfWork.accountsDb.get('ACCOUNT_B')!.currentBalance = '1000';
+    const calls: string[] = [];
+    const counting: UnitOfWorkPort = {
+      execute: work => fakeUnitOfWork.execute(ctx => work({
+        ...ctx,
+        accounts: {
+          ...ctx.accounts,
+          lockForUpdate: accountId => {
+            calls.push('single');
+            return ctx.accounts.lockForUpdate(accountId);
+          },
+          lockManyForUpdate: accountIds => {
+            calls.push('many');
+            expect(accountIds).toEqual(['ACCOUNT_B', 'ACCOUNT_A']);
+            return ctx.accounts.lockManyForUpdate(accountIds);
+          },
+        },
+      })),
+    };
+    await new TransferMoneyUseCase(counting).execute({
+      sourceAccountId: 'ACCOUNT_B', destinationAccountNumber: 'ACC_NUM_A',
+      amount: '1000', idempotencyKey: 'reverse-source-lock', initiatedByUserId: 'User_2',
+    });
+    expect(calls).toEqual(['many']);
+    expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_A')!.currentBalance).toBe('51000');
+    expect(fakeUnitOfWork.accountsDb.get('ACCOUNT_B')!.currentBalance).toBe('0');
+    expect(fakeUnitOfWork.transactionsDb.size).toBe(2);
   });
 
   const request = {
