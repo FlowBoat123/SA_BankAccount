@@ -1,6 +1,9 @@
 // Reproducible deep-history benchmark. Uses dedicated *_test DB; never truncates other data.
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const { randomUUID } = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
 const { Client } = require('pg');
 const jwt = require('jsonwebtoken');
@@ -25,6 +28,50 @@ const runId = randomUUID();
 const user = randomUUID();
 const token = jwt.sign({ sub: user, email: `p2-${runId}@example.test` }, secret, { expiresIn: '2h' });
 const histories = [];
+const results = [];
+let child;
+let logs = '';
+
+async function start(dist, port) {
+  logs = '';
+  child = spawn(process.execPath, [path.join(dist, 'main.js')], {
+    cwd: root,
+    env: {
+      ...process.env,
+      DATABASE_URL: databaseUrl,
+      PORT: String(port),
+      NODE_ENV: 'production',
+      JWT_ACCESS_SECRET: secret,
+      JWT_ACCESS_TTL: '2h',
+      BCRYPT_ROUNDS: '12',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  for (const stream of [child.stdout, child.stderr]) {
+    stream.on('data', (chunk) => {
+      logs = (logs + chunk).slice(-6000);
+    });
+  }
+  for (let n = 0; n < 150; n++) {
+    if (child.exitCode !== null) throw new Error(logs);
+    try {
+      if ((await fetch(`http://127.0.0.1:${port}/api/v1/accounts`)).status === 401) return;
+    } catch {
+      // Wait for server startup.
+    }
+    await new Promise((ok) => setTimeout(ok, 100));
+  }
+  throw new Error('Startup timeout: ' + logs);
+}
+
+async function stop() {
+  if (child && child.exitCode === null) {
+    const exit = once(child, 'exit');
+    child.kill();
+    await exit;
+  }
+  child = null;
+}
 
 async function seed() {
   await db.query(
@@ -68,6 +115,82 @@ async function seed() {
   await db.query('ANALYZE financial_transactions');
 }
 
+async function plans() {
+  const h = histories.at(-1);
+  const queries = {
+    offset: [
+      'SELECT * FROM financial_transactions WHERE account_id = $1 ORDER BY created_at DESC, id DESC OFFSET $2 LIMIT 20',
+      [h.id, h.offset],
+    ],
+    seek: [
+      `SELECT * FROM financial_transactions
+       WHERE account_id = $1
+         AND (created_at, id) < (
+           SELECT created_at, id FROM financial_transactions WHERE id = $2 AND account_id = $1
+         )
+       ORDER BY created_at DESC, id DESC LIMIT 21`,
+      [h.id, h.anchor],
+    ],
+  };
+  for (const [name, [sql, args]] of Object.entries(queries)) {
+    const plan = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql, args);
+    fs.writeFileSync(path.join(output, `plan-${name}.json`), JSON.stringify(plan.rows, null, 2));
+  }
+}
+
+async function load(base, scenario, duration) {
+  const latencies = [];
+  const errors = {};
+  const startTime = performance.now();
+  const deadline = startTime + duration * 1000;
+  let successes = 0;
+
+  await Promise.all(
+    Array.from({ length: scenario.clients }, async () => {
+      while (performance.now() < deadline) {
+        const request = scenario.request();
+        const t = performance.now();
+        try {
+          const res = await fetch(base + request.path, {
+            method: 'GET',
+            signal: AbortSignal.timeout(45000),
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          });
+          const body = await res.json();
+          if (res.status !== 200 || body.success !== true) {
+            throw new Error(`${res.status}:${body.error?.code}`);
+          }
+          assert.deepEqual(
+            (body.data.items || body.data).map((r) => r.id),
+            scenario.expected,
+          );
+          successes++;
+        } catch (error) {
+          const key = error.message.slice(0, 150);
+          errors[key] = (errors[key] || 0) + 1;
+        }
+        latencies.push(performance.now() - t);
+      }
+    }),
+  );
+
+  const elapsed = (performance.now() - startTime) / 1000;
+  latencies.sort((a, b) => a - b);
+  const percentile = (p) =>
+    latencies.length ? latencies[Math.min(latencies.length - 1, Math.ceil(latencies.length * p) - 1)] : null;
+
+  return {
+    seconds: elapsed,
+    requests: latencies.length,
+    successes,
+    errors,
+    successRps: successes / elapsed,
+    p50: percentile(0.5),
+    p95: percentile(0.95),
+    p99: percentile(0.99),
+  };
+}
+
 async function cleanup() {
   await db.query(
     'DELETE FROM financial_transactions WHERE account_id IN (SELECT id FROM bank_accounts WHERE user_id = $1)',
@@ -79,14 +202,52 @@ async function cleanup() {
 }
 
 async function main() {
+  fs.mkdirSync(output, { recursive: true });
   await db.connect();
   try {
     await seed();
-    console.log(
-      'Seeded deep history targets:',
-      histories.map((h) => ({ size: h.size, page: h.page, offset: h.offset, anchor: h.anchor })),
-    );
+    await plans();
+
+    for (let round = 1; round <= rounds; round++) {
+      const variants = process.env.VARIANTS
+        ? process.env.VARIANTS.split(',')
+        : round % 2
+          ? ['baseline', 'improved']
+          : ['improved', 'baseline'];
+
+      for (const variant of variants) {
+        const port = 3317;
+        await start(variant === 'baseline' ? baseline : path.join(root, 'dist'), port);
+        try {
+          for (const h of histories) {
+            const scenario = {
+              name: `history_${h.size}_deep`,
+              clients: 5,
+              expected: h.expected,
+              request: () => ({
+                path:
+                  variant === 'baseline'
+                    ? `/accounts/${h.id}/transactions?page=${h.page}&limit=20`
+                    : `/accounts/${h.id}/transactions/feed?cursor=${h.anchor}&limit=20`,
+              }),
+            };
+
+            await load(`http://127.0.0.1:${port}/api/v1`, scenario, 2);
+            const metrics = await load(`http://127.0.0.1:${port}/api/v1`, scenario, seconds);
+            const row = { round, variant, scenario: scenario.name, clients: scenario.clients, ...metrics };
+            results.push(row);
+            console.log(
+              JSON.stringify({ round, variant, scenario: scenario.name, rps: row.successRps, p95: row.p95, errors: row.errors }),
+            );
+            assert.ok(row.successes > 0, 'No successful operations in this scenario');
+          }
+        } finally {
+          await stop();
+        }
+      }
+    }
   } finally {
+    await stop();
     await cleanup();
   }
 }
@@ -98,4 +259,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { baseline, db, histories, output, root, rounds, seconds, secret, token, seed, cleanup };
+module.exports = { baseline, db, histories, output, results, root, rounds, seconds, secret, token, seed, plans, load, cleanup };
