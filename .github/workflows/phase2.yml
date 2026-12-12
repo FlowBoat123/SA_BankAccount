@@ -1,0 +1,82 @@
+name: Phase 2 verification
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: postgresql://postgres:phase2_test@127.0.0.1:5432/bank_phase2_ci_test
+      JWT_ACCESS_SECRET: phase2-ci-only-secret
+    services:
+      postgres:
+        image: postgres:15.19
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: phase2_test
+          POSTGRES_DB: bank_phase2_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+          cache: npm
+      - run: npm ci
+      - run: npm run phase2:verify
+      - name: Check transfer benchmark setup and reconciliation
+        env:
+          TRANSFER_ROUNDS: '1'
+          TRANSFER_CLIENTS: '4'
+          TRANSFER_SECONDS: '1'
+        run: |
+          npm run phase2:transfer:baseline
+          npm run phase2:transfer
+          npm run phase2:transfer:report
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=moderate --json > .phase2/verification/runtime-audit.json
+      - name: Smoke test the production image
+        run: |
+          docker build --tag bank-phase2:test .
+          docker run -d --network host --name bank-phase2-smoke \
+            -e DATABASE_URL -e JWT_ACCESS_SECRET bank-phase2:test
+          for attempt in {1..60}; do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/v1/accounts)" = 401 ]; then
+              node scripts/phase2/docker-smoke.cjs
+              exit $?
+            fi
+            sleep 1
+          done
+          docker logs bank-phase2-smoke
+          exit 1
+      - name: Save Docker logs
+        if: always()
+        run: |
+          mkdir -p .phase2/verification
+          docker logs bank-phase2-smoke > .phase2/verification/docker.log 2>&1 || true
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-verification
+          path: |
+            .phase2/verification
+            .phase2/transfers
+          if-no-files-found: warn
