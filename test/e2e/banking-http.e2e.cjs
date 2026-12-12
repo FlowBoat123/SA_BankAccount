@@ -597,3 +597,57 @@ for (const [type, referenceType, expectedBalance] of [
     assert.ok(history.data.every(entry => !Object.hasOwn(entry, 'idempotencyKey')));
   });
 }
+
+test('phase2 HTTP: cursor feed first, next, last pages match legacy history', async () => {
+  const a = await open(alice, '100');
+  for (let i = 0; i < 4; i++) {
+    await http(`/accounts/${a.id}/transactions`, {
+      method: 'POST', token: alice.token, body: { type: 'CREDIT', amount: '1' }, status: 201,
+    });
+  }
+  const endpoint = `/accounts/${a.id}/transactions/feed`;
+
+  const first = (await http(`${endpoint}?limit=2`, { token: alice.token })).data;
+  assert.equal(first.items.length, 2);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextCursor, first.items[1].id);
+
+  const second = (await http(`${endpoint}?limit=2&cursor=${first.nextCursor}`, { token: alice.token })).data;
+  assert.equal(second.items.length, 2);
+  assert.equal(second.hasMore, true);
+  assert.equal(second.nextCursor, second.items[1].id);
+
+  const last = (await http(`${endpoint}?limit=2&cursor=${second.nextCursor}`, { token: alice.token })).data;
+  assert.equal(last.items.length, 1);
+  assert.equal(last.hasMore, false);
+  assert.equal(last.nextCursor, null);
+
+  const feedItems = [...first.items, ...second.items, ...last.items];
+  assert.equal(new Set(feedItems.map(t => t.id)).size, 5);
+
+  const legacy = await http(`/accounts/${a.id}/transactions?limit=20`, { token: alice.token });
+  assert.equal(legacy.pagination.total, 5);
+  assert.deepEqual(feedItems.map(t => t.id), legacy.data.map(t => t.id));
+  assert.deepEqual(feedItems, legacy.data);
+});
+
+test('phase2 HTTP: feed rejects missing token, foreign account, invalid params and unknown cursor', async () => {
+  const a = await open(alice, '100');
+  const endpoint = `/accounts/${a.id}/transactions/feed`;
+
+  await http(endpoint, { status: 401, code: 'UNAUTHORIZED' });
+  await http(endpoint, { token: bob.token, status: 404, code: 'ACCOUNT_NOT_FOUND' });
+
+  for (const query of [
+    'limit=0',
+    'limit=101',
+    'cursor=invalid',
+    'page=2',
+    'from=invalid',
+    'from=2026-02-01T00:00:00.000Z&to=2026-01-01T00:00:00.000Z',
+  ]) {
+    await http(`${endpoint}?${query}`, { token: alice.token, status: 400, code: 'VALIDATION_ERROR' });
+  }
+
+  await http(`${endpoint}?cursor=${randomUUID()}`, { token: alice.token, status: 400, code: 'VALIDATION_ERROR' });
+});
