@@ -13,6 +13,7 @@
     "phase2:report": "node scripts/phase2/report.cjs",
     "phase2:transfer": "node scripts/phase2/benchmark-transfer.cjs",
     "phase2:transfer:report": "node scripts/phase2/report-transfer.cjs",
+    "phase2:verify": "node scripts/phase2/verify.cjs",
     "test": "jest",
     "test:e2e": "prisma generate && npm run build && node --test --test-concurrency=1 test/e2e/banking-http.e2e.cjs",
     "test:swagger": "npm run build && node test/swagger.contract.cjs",
