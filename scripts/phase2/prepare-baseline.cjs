@@ -1,5 +1,6 @@
 // Build a detached, pinned source snapshot using the same installed dependencies.
 const { execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -34,7 +35,15 @@ if (!fs.existsSync(sourceModules)) {
 run(process.execPath, [path.join(root, 'node_modules/@nestjs/cli/bin/nest.js'), 'build'], source);
 run(process.execPath, [path.join(root, 'node_modules/tsc-alias/dist/bin/index.js')], source);
 
+const outputParent = path.dirname(output);
+if (fs.realpathSync(outputParent) !== fs.realpathSync(path.join(root, '.phase2')) ||
+    fs.realpathSync(outputParent) !== path.join(fs.realpathSync(root), '.phase2') ||
+    (fs.existsSync(output) && fs.realpathSync(output) !== path.join(fs.realpathSync(outputParent), 'baseline-dist'))) {
+  throw new Error('Baseline output must be inside the workspace .phase2 directory');
+}
 fs.rmSync(output, { recursive: true, force: true });
 fs.mkdirSync(output, { recursive: true });
 fs.cpSync(path.join(source, 'dist'), output, { recursive: true });
+const lockHash = createHash('sha256').update(fs.readFileSync(path.join(root, 'package-lock.json'))).digest('hex');
+fs.writeFileSync(path.join(output, 'provenance.json'), JSON.stringify({ commit, lockHash, node: process.version }) + '\n');
 console.log('Baseline built at', commit);
