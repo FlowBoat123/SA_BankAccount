@@ -127,4 +127,20 @@ describe('validateEnv', () => {
       expect(() => validateEnv(config)).toThrow('Invalid environment variables');
     });
   });
+
+  describe('TRANSFER_COMPACT_WRITE', () => {
+    it('mặc định bật ghi gộp ("on")', () => {
+      expect(validateEnv({ ...validConfig }).TRANSFER_COMPACT_WRITE).toBe('on');
+    });
+
+    it('chấp nhận "off" để quay về ghi theo lô', () => {
+      expect(validateEnv({ ...validConfig, TRANSFER_COMPACT_WRITE: 'off' }).TRANSFER_COMPACT_WRITE).toBe('off');
+    });
+
+    it('throw khi giá trị không phải "on" hoặc "off"', () => {
+      for (const value of ['true', 'ON', '1', '']) {
+        expect(() => validateEnv({ ...validConfig, TRANSFER_COMPACT_WRITE: value })).toThrow('Invalid environment variables');
+      }
+    });
+  });
 });

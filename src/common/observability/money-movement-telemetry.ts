@@ -4,6 +4,8 @@ const COUNTERS = ['attempts', 'committed', 'rejected', 'retries', 'retry_exhaust
 const TIMINGS = [
   'transaction_start', 'transaction_callback', 'transaction_finish',
   'transaction_attempt', 'account_lock_query',
+  // One observation per transfer write statement: three in batch mode, one compact.
+  'transfer_write',
 ] as const;
 const COUNTER_NAMES = new Set<string>(COUNTERS);
 const TIMING_NAMES = new Set<string>(TIMINGS);

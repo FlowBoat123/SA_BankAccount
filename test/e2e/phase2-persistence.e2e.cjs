@@ -108,12 +108,14 @@ before(async () => {
   transfer = new TransferMoneyUseCase(uow);
 });
 
-beforeEach(async () => {
+async function resetFixture() {
   await deleteFixtureRows();
   await db.query(
     "UPDATE bank_accounts SET current_balance = 100, status = 'ACTIVE', closed_at = NULL WHERE id = ANY($1::text[])", [ids],
   );
-});
+}
+
+beforeEach(resetFixture);
 
 after(async () => {
   try {
@@ -924,3 +926,231 @@ for (const exhaust of [false, true]) {
     assert.equal(await prisma.financialTransaction.count({ where: { id: { in: abortedIds } } }), 0);
   });
 }
+
+// ---------------------------------------------------------------------------
+// Step 07.3: compact and batch transfer writes give the same results
+// ---------------------------------------------------------------------------
+
+const WRITE_MODES = ['off', 'on'];
+
+/** A unit of work in one TRANSFER_COMPACT_WRITE mode, configured as the app does. */
+const unitOfWorkInMode = (mode, telemetry) => new PrismaUnitOfWork(prisma, telemetry, {
+  get: (key) => (key === 'TRANSFER_COMPACT_WRITE' ? mode : undefined),
+});
+
+/** The stored transfer row, read with pg so no Prisma mapping is involved. */
+const storedTransfer = async (transferId) => (await db.query(
+  `SELECT source_account_id, destination_account_id, initiated_by_user_id, amount::text, description,
+          idempotency_key, status::text
+   FROM transfers WHERE id = $1`, [transferId],
+)).rows[0];
+
+/** The ledger rows of one transfer without generated IDs and timestamps, DEBIT first. */
+const storedLedger = async (transferId) => (await db.query(
+  `SELECT account_id, transaction_type::text AS type, reference_type::text AS reference, amount::text,
+          balance_after::text, description, status::text, idempotency_key
+   FROM financial_transactions WHERE transfer_id = $1 ORDER BY transaction_type::text DESC`, [transferId],
+)).rows;
+
+for (const mode of WRITE_MODES) {
+  test(`transfer write ${mode}: an amount above 2^53 with a leading zero stays exact in balances, entries and replays`, async () => {
+    const amount = '9007199254740993'; // 2^53 + 1
+    assert.notEqual(String(Number(amount)), amount, 'a JavaScript number would round this amount');
+    await db.query('UPDATE bank_accounts SET current_balance = $2::numeric WHERE id = $1', [ids[0], amount]);
+    const useCase = new TransferMoneyUseCase(unitOfWorkInMode(mode));
+    const cmd = command({ amount: `0${amount}`, description: 'above 2^53' });
+
+    // The same request sent 10 times at once: one creation, nine replays.
+    const results = await Promise.all(Array.from({ length: 10 }, () => useCase.execute(cmd)));
+    assert.equal(results.filter((result) => !result.isReplay).length, 1);
+    const created = results.find((result) => !result.isReplay).transfer;
+    for (const result of results) assert.deepEqual(result.transfer, created);
+    assert.ok(created.createdAt instanceof Date);
+    assert.deepEqual({ ...created, id: undefined, createdAt: undefined }, {
+      id: undefined, createdAt: undefined,
+      sourceAccountId: ids[0], destinationAccountId: ids[1], initiatedByUserId: userId,
+      amount, description: 'above 2^53', idempotencyKey: cmd.idempotencyKey, status: 'COMPLETED',
+    });
+
+    assert.deepEqual(await storedTransfer(created.id), {
+      source_account_id: ids[0], destination_account_id: ids[1], initiated_by_user_id: userId,
+      amount, description: 'above 2^53', idempotency_key: cmd.idempotencyKey, status: 'COMPLETED',
+    });
+    const destinationAfter = (BigInt(amount) + 100n).toString();
+    assert.deepEqual(await storedLedger(created.id), [
+      { account_id: ids[0], type: 'DEBIT', reference: 'TRANSFER_OUT', amount, balance_after: '0',
+        description: 'above 2^53', status: 'COMPLETED', idempotency_key: null },
+      { account_id: ids[1], type: 'CREDIT', reference: 'TRANSFER_IN', amount, balance_after: destinationAfter,
+        description: 'above 2^53', status: 'COMPLETED', idempotency_key: null },
+    ]);
+    assert.equal(await balanceOf(0), '0');
+    assert.equal(await balanceOf(1), destinationAfter);
+    assert.equal(await transferCount(), 1);
+    assert.equal(await entryCount(), 2);
+  });
+
+  test(`transfer write ${mode}: 20 concurrent one-way transfers each see the previous balance`, async () => {
+    const useCase = new TransferMoneyUseCase(unitOfWorkInMode(mode));
+    await Promise.all(Array.from({ length: 20 }, () => useCase.execute(command({ amount: '1' }))));
+
+    // Row locks serialize the transfers: a lost update would repeat a balance_after.
+    const after = async (type) => (await db.query(
+      `SELECT balance_after::text AS balance FROM financial_transactions
+       WHERE account_id = ANY($1::text[]) AND transaction_type = $2::"TransactionType"
+       ORDER BY balance_after`, [ids, type],
+    )).rows.map((row) => row.balance);
+    assert.deepEqual(await after('DEBIT'), Array.from({ length: 20 }, (_, i) => String(80 + i)));
+    assert.deepEqual(await after('CREDIT'), Array.from({ length: 20 }, (_, i) => String(101 + i)));
+    assert.equal(await balanceOf(0), '80');
+    assert.equal(await balanceOf(1), '120');
+  });
+
+  test(`transfer write ${mode}: 40 concurrent crossed transfers finish, conserve money and pair every entry`, async () => {
+    const useCase = new TransferMoneyUseCase(unitOfWorkInMode(mode));
+    await Promise.all(Array.from({ length: 40 }, (_, i) => useCase.execute(command(i % 2
+      ? { sourceAccountId: ids[1], destinationAccountNumber: numbers[0], amount: '1' }
+      : { amount: '1' }))));
+
+    assert.equal(await balanceOf(0), '100');
+    assert.equal(await balanceOf(1), '100');
+    assert.equal(await transferCount(), 40);
+    assert.equal(await entryCount(), 80);
+    // Every transfer has its DEBIT on the source and its CREDIT on the destination, same amount.
+    const paired = await db.query(
+      `SELECT count(*)::int AS n FROM transfers t
+       WHERE t.initiated_by_user_id = $1
+         AND EXISTS (SELECT 1 FROM financial_transactions e WHERE e.transfer_id = t.id
+                     AND e.transaction_type = 'DEBIT' AND e.account_id = t.source_account_id AND e.amount = t.amount)
+         AND EXISTS (SELECT 1 FROM financial_transactions e WHERE e.transfer_id = t.id
+                     AND e.transaction_type = 'CREDIT' AND e.account_id = t.destination_account_id AND e.amount = t.amount)`,
+      [userId],
+    );
+    assert.equal(paired.rows[0].n, 40);
+  });
+}
+
+test('transfer write off vs on: the same requests give the same results, balances, transfers and ledger', async () => {
+  // Fixed keys so both runs send identical requests; the fixture is reset between runs.
+  const keys = Array.from({ length: 5 }, (_, i) => `step07-equivalence-${i}-${randomUUID()}`);
+  const requests = [
+    { amount: '10', description: 'first' },
+    { sourceAccountId: ids[1], destinationAccountNumber: numbers[2], amount: '25' },
+    { sourceAccountId: ids[2], destinationAccountNumber: numbers[0], amount: '7', description: null },
+    { destinationAccountNumber: numbers[2], amount: '097', description: 'whole balance, leading zero' },
+    { sourceAccountId: ids[1], destinationAccountNumber: numbers[0], amount: '85' },
+  ].map((request, i) => command({ ...request, idempotencyKey: keys[i] }));
+  const withoutGenerated = ({ id, createdAt, ...rest }) => rest;
+
+  const run = async (mode) => {
+    await resetFixture();
+    const telemetry = new MoneyMovementTelemetry();
+    const useCase = new TransferMoneyUseCase(unitOfWorkInMode(mode, telemetry));
+    const results = [];
+    for (const request of requests) results.push(await useCase.execute(request));
+    const rejected = await useCase.execute(command({ amount: '86', idempotencyKey: `step07-insufficient-${keys[0]}` }))
+      .then(() => 'accepted', (error) => error.errorCode);
+    const replay = await useCase.execute(requests[0]);
+    return {
+      writes: telemetry.snapshot().timings.transfer_write?.count,
+      outcome: {
+        results: results.map((result) => ({ isReplay: result.isReplay, transfer: withoutGenerated(result.transfer) })),
+        rejected,
+        replay: { isReplay: replay.isReplay, sameId: replay.transfer.id === results[0].transfer.id,
+          transfer: withoutGenerated(replay.transfer) },
+        balances: await balances(),
+        transfers: await Promise.all(results.map((result) => storedTransfer(result.transfer.id))),
+        ledger: await Promise.all(results.map((result) => storedLedger(result.transfer.id))),
+      },
+    };
+  };
+
+  const batch = await run('off');
+  const compact = await run('on');
+  assert.deepEqual(compact.outcome, batch.outcome);
+  // Both paths really ran: three write statements per new transfer in batch, one in compact.
+  assert.equal(batch.writes, 15);
+  assert.equal(compact.writes, 5);
+
+  assert.equal(batch.outcome.rejected, 'INSUFFICIENT_FUNDS');
+  assert.deepEqual(batch.outcome.replay.isReplay, true);
+  assert.equal(batch.outcome.replay.sameId, true);
+  assert.equal(batch.outcome.results[3].transfer.amount, '97');
+  const final = Object.fromEntries(batch.outcome.balances.map((row) => [row.id, row.balance]));
+  assert.deepEqual([final[ids[0]], final[ids[1]], final[ids[2]]], ['85', '0', '215']);
+});
+
+// ---------------------------------------------------------------------------
+// Step 07.4: a failing compact write rolls back everything it touched
+// ---------------------------------------------------------------------------
+
+/** Balances, transfers and ledger entries of the fixture, to compare before and after. */
+const fixtureState = async () => ({ balances: await balances(), transfers: await transferCount(), entries: await entryCount() });
+
+/** Locks accounts 0 and 1 like the use case, then posts directly, bypassing its checks. */
+const postDirectly = (overrides) => unitOfWorkInMode('on').execute(async (ctx) => {
+  await ctx.accounts.lockManyForUpdate([ids[0], ids[1]]);
+  return ctx.transfers.post({
+    sourceAccountId: ids[0], destinationAccountId: ids[1], initiatedByUserId: userId,
+    amount: '10', description: null, idempotencyKey: randomUUID(),
+    sourceBalance: '90', destinationBalance: '110',
+    ...overrides,
+  });
+});
+
+/** Matches a PostgreSQL error by constraint name or message, wherever Prisma puts it. */
+const databaseError = (text) => (error) => {
+  const detail = `${error?.message ?? ''} ${JSON.stringify(error?.meta ?? {})} ${error?.cause?.message ?? ''}`;
+  assert.ok(detail.includes(text), `expected "${text}" in: ${detail}`);
+  return true;
+};
+
+for (const [name, overrides, expected] of [
+  // Fails in the transfer insert, after both balances were already updated.
+  ['an unknown initiating user (foreign key)', { initiatedByUserId: randomUUID() }, 'transfers_initiated_by_user_id_fkey'],
+  ['a zero amount (transfer check)', { amount: '0' }, 'transfers_amount_positive_check'],
+  // Fails in the balance update itself.
+  ['a negative source balance (account check)', { sourceBalance: '-1' }, 'bank_accounts_balance_nonnegative_check'],
+  ['a balance over 18 digits (NUMERIC(18,0))', { destinationBalance: '1000000000000000000' }, 'numeric field overflow'],
+]) {
+  test(`transfer write on: ${name} rolls back balances, transfer and entries`, async () => {
+    const before = await fixtureState();
+    await assert.rejects(postDirectly(overrides), databaseError(expected));
+    assert.deepEqual(await fixtureState(), before);
+  });
+}
+
+test('transfer write on: a reused idempotency key (unique) rolls back without touching the first transfer', async () => {
+  const first = await new TransferMoneyUseCase(unitOfWorkInMode('on')).execute(command());
+  const before = await fixtureState();
+  const firstLedger = await storedLedger(first.transfer.id);
+
+  await assert.rejects(
+    postDirectly({ idempotencyKey: first.transfer.idempotencyKey, sourceBalance: '80', destinationBalance: '120' }),
+    databaseError('transfers_source_account_id_idempotency_key_key'),
+  );
+  assert.deepEqual(await fixtureState(), before);
+  assert.deepEqual(await storedLedger(first.transfer.id), firstLedger);
+  assert.equal(await balanceOf(0), '90');
+});
+
+test('transfer write on: a missing destination row writes nothing and rolls back the source balance', async () => {
+  const before = await fixtureState();
+  await assert.rejects(postDirectly({ destinationAccountId: randomUUID() }), /Transfer was not posted/);
+  assert.deepEqual(await fixtureState(), before);
+});
+
+test('transfer write on: an error after the compact write rolls back everything it wrote', async () => {
+  const before = await fixtureState();
+  const failing = withContext((ctx) => ({
+    ...ctx,
+    transfers: {
+      ...ctx.transfers,
+      post: async (input) => {
+        await ctx.transfers.post(input);
+        throw new Error('injected after compact write');
+      },
+    },
+  }), unitOfWorkInMode('on'));
+  await assert.rejects(new TransferMoneyUseCase(failing).execute(command()), /injected after compact write/);
+  assert.deepEqual(await fixtureState(), before);
+});

@@ -63,6 +63,12 @@ export interface TransferRecord {
   createdAt: Date;
 }
 
+/** A new transfer plus the balances both accounts must have after it. */
+export interface PostTransferInput extends CreateTransferInput {
+  sourceBalance: string;
+  destinationBalance: string;
+}
+
 export interface TransferExecutionResult {
   transfer: TransferRecord;
   isReplay: boolean;
@@ -99,6 +105,14 @@ export interface MoneyMovementTransactionContext {
   };
 
   transfers: {
+    /**
+     * Present only when compact writes are on (TRANSFER_COMPACT_WRITE=on).
+     * Writes both balances, the transfer and both ledger entries in one
+     * statement. The caller must already hold both account locks and have
+     * checked funds. When absent, use updateBalances, create and createMany.
+     */
+    post?(input: PostTransferInput): Promise<TransferRecord>;
+
     findBySourceAndIdempotencyKey(
       sourceAccountId: string,
       idempotencyKey: string,

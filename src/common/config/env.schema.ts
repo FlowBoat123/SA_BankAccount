@@ -51,6 +51,11 @@ class EnvironmentVariables {
   @Min(4)
   @Max(15)
   BCRYPT_ROUNDS: number = 12;
+
+  // Cách ghi chuyển khoản. "on": một câu SQL ghi 2 số dư, giao dịch và 2 bút
+  // toán. "off": ghi theo lô như Bước 02 (3 câu ghi), giữ lại để so sánh.
+  @IsIn(["off", "on"])
+  TRANSFER_COMPACT_WRITE: "off" | "on" = "on";
 }
 
 export function validateEnv(
