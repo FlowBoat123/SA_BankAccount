@@ -50,3 +50,33 @@ jobs:
           npm run phase2:baseline
           npm run phase2:transfer
           npm run phase2:transfer:report
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=moderate --json > .phase2/verification/runtime-audit.json
+      - name: Smoke test the production image
+        run: |
+          docker build --tag bank-phase2:test .
+          docker run -d --network host --name bank-phase2-smoke \
+            -e DATABASE_URL -e JWT_ACCESS_SECRET bank-phase2:test
+          for attempt in {1..60}; do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/v1/accounts)" = 401 ]; then
+              node scripts/phase2/docker-smoke.cjs
+              exit $?
+            fi
+            sleep 1
+          done
+          docker logs bank-phase2-smoke
+          exit 1
+      - name: Save Docker logs
+        if: always()
+        run: |
+          mkdir -p .phase2/verification
+          docker logs bank-phase2-smoke > .phase2/verification/docker.log 2>&1 || true
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-verification
+          path: |
+            .phase2/verification
+            .phase2/transfers
+          if-no-files-found: warn
