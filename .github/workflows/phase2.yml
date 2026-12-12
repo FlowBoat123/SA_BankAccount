@@ -1,0 +1,52 @@
+name: Phase 2 verification
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: postgresql://postgres:phase2_test@127.0.0.1:5432/bank_phase2_ci_test
+      JWT_ACCESS_SECRET: phase2-ci-only-secret
+    services:
+      postgres:
+        image: postgres:15.19
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: phase2_test
+          POSTGRES_DB: bank_phase2_ci_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+          cache: npm
+      - run: npm ci
+      - run: npm run phase2:verify
+      - name: Check transfer benchmark setup and reconciliation
+        env:
+          TRANSFER_ROUNDS: '1'
+          TRANSFER_CLIENTS: '4'
+          TRANSFER_SECONDS: '1'
+        run: |
+          npm run phase2:baseline
+          npm run phase2:transfer
+          npm run phase2:transfer:report
