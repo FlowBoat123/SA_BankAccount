@@ -32,8 +32,9 @@ export TRANSFER_OUTPUT="$KAGGLE_RESULTS/transfers"
 export TRANSFER_ROUNDS=3 TRANSFER_SECONDS=10 TRANSFER_CLIENTS=10,50
 npm ci
 npm run phase2:verify
-npm run phase2:baseline
+npm run phase2:transfer:baseline
 npm run phase2:transfer
 npm run phase2:transfer:report
+python scripts/phase2/plot-transfers.py "$TRANSFER_OUTPUT"
 cat "$TRANSFER_OUTPUT/summary.md"
 git rev-parse HEAD > "$KAGGLE_RESULTS/commit.txt"

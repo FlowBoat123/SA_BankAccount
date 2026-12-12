@@ -11,7 +11,7 @@ const { Client } = require('pg');
 const fixtures = require('./transfer-fixtures.cjs');
 
 const root = path.resolve(__dirname, '../..');
-const original = 'c347c921d77ba533cfacd8e180feccef720be013';
+const baseline = require('./transfer-baseline.cjs');
 const databaseUrl = new URL(process.env.PHASE2_DATABASE_URL || process.env.DATABASE_URL || 'postgresql://localhost/missing');
 const output = path.resolve(root, process.env.TRANSFER_OUTPUT || '.phase2/transfers');
 const secret = randomUUID();
@@ -222,11 +222,11 @@ async function main() {
   const commit = git('rev-parse', 'HEAD');
   assert.equal(git('status', '--porcelain', '--untracked-files=no'), '', 'Commit tracked changes before measuring');
   const lockHash = createHash('sha256').update(fs.readFileSync(path.join(root, 'package-lock.json'))).digest('hex');
-  const baselineDist = '.phase2/baseline-dist';
+  const baselineDist = baseline.dist;
   const provenance = JSON.parse(fs.readFileSync(path.join(root, baselineDist, 'provenance.json'), 'utf8'));
-  assert.deepEqual(provenance, { commit: original, lockHash, node: process.version }, 'Rebuild the baseline using npm run phase2:baseline');
+  assert.deepEqual(provenance, { commit: baseline.ref, lockHash, node: process.version }, 'Rebuild the baseline using npm run phase2:transfer:baseline');
   const profiles = [
-    { name: 'baseline', dist: baselineDist, commit: original, admission: 'off' },
+    { name: 'step02', dist: baselineDist, commit: baseline.ref, admission: 'off' },
     { name: 'submission', dist: 'dist', commit, admission: 'off' },
     { name: 'submission-account', dist: 'dist', commit, admission: 'account' },
   ];
@@ -237,7 +237,7 @@ async function main() {
     await sampler.connect();
     const { rows: [postgres] } = await db.query('SHOW server_version');
     const result = {
-      schemaVersion: 1, commit, lockHash, baseline: original, node: process.version,
+      schemaVersion: 1, commit, lockHash, baseline: baseline.ref, node: process.version,
       postgres: postgres.server_version, platform: process.platform, cpu: os.cpus()[0]?.model,
       logicalCpus: os.availableParallelism(), totalMemoryBytes: os.totalmem(),
       startedAt: new Date().toISOString(), rounds, seconds, concurrency, profiles, measurements: [],

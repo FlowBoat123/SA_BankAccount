@@ -12,6 +12,7 @@
     "phase2:benchmark": "node scripts/phase2/benchmark.cjs",
     "phase2:report": "node scripts/phase2/report.cjs",
     "phase2:transfer": "node scripts/phase2/benchmark-transfer.cjs",
+    "phase2:transfer:baseline": "node scripts/phase2/prepare-baseline.cjs --transfer",
     "phase2:transfer:report": "node scripts/phase2/report-transfer.cjs",
     "phase2:verify": "node scripts/phase2/verify.cjs",
     "test": "jest",

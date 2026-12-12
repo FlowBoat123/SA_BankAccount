@@ -47,7 +47,7 @@ jobs:
           TRANSFER_CLIENTS: '4'
           TRANSFER_SECONDS: '1'
         run: |
-          npm run phase2:baseline
+          npm run phase2:transfer:baseline
           npm run phase2:transfer
           npm run phase2:transfer:report
       - name: Audit runtime dependencies

@@ -14,7 +14,7 @@ function render(result) {
   const lines = [
     '# Transfer benchmark', '',
     '- Measured revision: ' + result.commit,
-    '- Original revision: ' + result.baseline,
+    '- Step 02 baseline: ' + result.baseline,
     '- Runtime: ' + result.platform + ', ' + result.cpu + ', ' + result.logicalCpus + ' logical CPUs available, Node ' + result.node + ', PostgreSQL ' + result.postgres,
     '- ' + result.rounds + ' rounds at ' + result.seconds + ' seconds of load per profile and scenario. Warm-up is excluded.',
     '',

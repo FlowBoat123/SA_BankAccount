@@ -5,9 +5,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '../..');
-const commit = 'c347c921d77ba533cfacd8e180feccef720be013';
-const source = path.join(root, '.phase2/baseline-source');
-const output = path.join(root, '.phase2/baseline-dist');
+const transfer = process.argv.includes('--transfer') ? require('./transfer-baseline.cjs') : null;
+const commit = transfer?.ref || 'c347c921d77ba533cfacd8e180feccef720be013';
+const source = path.join(root, transfer?.source || '.phase2/baseline-source');
+const output = path.join(root, transfer?.dist || '.phase2/baseline-dist');
 
 function run(cmd, args, cwd = root) {
   execFileSync(cmd, args, { cwd, stdio: 'inherit', windowsHide: true });
@@ -38,7 +39,7 @@ run(process.execPath, [path.join(root, 'node_modules/tsc-alias/dist/bin/index.js
 const outputParent = path.dirname(output);
 if (fs.realpathSync(outputParent) !== fs.realpathSync(path.join(root, '.phase2')) ||
     fs.realpathSync(outputParent) !== path.join(fs.realpathSync(root), '.phase2') ||
-    (fs.existsSync(output) && fs.realpathSync(output) !== path.join(fs.realpathSync(outputParent), 'baseline-dist'))) {
+    (fs.existsSync(output) && fs.realpathSync(output) !== path.join(fs.realpathSync(outputParent), path.basename(output)))) {
   throw new Error('Baseline output must be inside the workspace .phase2 directory');
 }
 fs.rmSync(output, { recursive: true, force: true });
