@@ -93,6 +93,8 @@ async function main() {
     assert.ok(transfer.parameters.some(parameter =>
       parameter.in === 'header' && parameter.name === 'Idempotency-Key' && parameter.required));
     assert.deepEqual(responseSchema(transfer, '200'), responseSchema(transfer, '201'));
+    assert.match(transfer.responses['503'].description, /TRANSFER_OVERLOADED/);
+    assert.match(transfer.responses['503'].description, /TRANSACTION_BUSY/);
     const cash = document.paths['/api/v1/accounts/{accountId}/transactions'].post;
     const cashKey = cash.parameters.find(parameter =>
       parameter.in === 'header' && parameter.name === 'Idempotency-Key');
