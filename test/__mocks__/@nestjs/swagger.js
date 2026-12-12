@@ -16,6 +16,8 @@ module.exports = {
   ApiParam: noopDecorator,
   ApiQuery: noopDecorator,
   ApiBody: noopDecorator,
+  // Unit tests do not inspect DTO metadata; HTTP tests exercise the real helper.
+  PickType: BaseDto => class extends BaseDto {},
   SwaggerModule: {
     createDocument: () => ({}),
     setup: () => {},

@@ -80,7 +80,7 @@ async function seed() {
     [user, `p2-${runId}@example.test`, 'Phase 2 benchmark', 'not-a-login-fixture'],
   );
 
-  for (const size of [10000, historySize]) {
+  for (const size of [...new Set([10000, historySize])].sort((a, b) => a - b)) {
     const id = randomUUID();
     await db.query(
       `INSERT INTO bank_accounts(id, user_id, account_number, account_name, account_type, updated_at)

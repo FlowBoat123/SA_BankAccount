@@ -47,3 +47,22 @@ export class IdempotencyKeyReusedError extends AppError {
     super(message);
   }
 }
+
+export class TransactionBusyError extends AppError {
+  readonly errorCode = 'TRANSACTION_BUSY';
+  readonly httpStatus = 503;
+
+  constructor(message = 'Transaction was rolled back and is still busy after one retry; retry later with the same request') {
+    super(message);
+  }
+}
+
+/** Raised before the database is touched, so nothing was written. */
+export class TransferOverloadedError extends AppError {
+  readonly errorCode = 'TRANSFER_OVERLOADED';
+  readonly httpStatus = 503;
+
+  constructor(message = 'Too many transfers are waiting; retry later with the same Idempotency-Key') {
+    super(message);
+  }
+}
