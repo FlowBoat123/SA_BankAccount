@@ -15,6 +15,7 @@ import {
 } from "./application/ports/transaction-query.port";
 import { PrismaUnitOfWork } from "./infrastructure/persistence/prisma-unit-of-work";
 import { PrismaTransactionQuery } from "./infrastructure/persistence/prisma-transaction-query";
+import { TransferAdmission } from "./infrastructure/transfer-admission";
 
 @Module({
   imports: [PrismaModule],
@@ -23,6 +24,7 @@ import { PrismaTransactionQuery } from "./infrastructure/persistence/prisma-tran
     TransfersController,
   ],
   providers: [
+    TransferAdmission,
     {
       provide: UNIT_OF_WORK,
       useClass: PrismaUnitOfWork,

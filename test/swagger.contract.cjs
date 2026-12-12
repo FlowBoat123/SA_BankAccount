@@ -93,6 +93,23 @@ async function main() {
     assert.ok(transfer.parameters.some(parameter =>
       parameter.in === 'header' && parameter.name === 'Idempotency-Key' && parameter.required));
     assert.deepEqual(responseSchema(transfer, '200'), responseSchema(transfer, '201'));
+    assert.match(transfer.responses['503'].description, /TRANSFER_OVERLOADED/);
+    assert.match(transfer.responses['503'].description, /TRANSACTION_BUSY/);
+    const cash = document.paths['/api/v1/accounts/{accountId}/transactions'].post;
+    const cashKey = cash.parameters.find(parameter =>
+      parameter.in === 'header' && parameter.name === 'Idempotency-Key');
+    assert.ok(cashKey, 'Cash requests must document the optional Idempotency-Key header');
+    assert.equal(cashKey.required, false);
+    assert.equal(cashKey.schema.type, 'string');
+    assert.equal(cashKey.schema.minLength, 16);
+    assert.equal(cashKey.schema.maxLength, 128);
+    assert.deepEqual(responseSchema(cash, '200'), responseSchema(cash, '201'));
+    assert.match(cash.responses['400'].description, /Idempotency-Key/);
+    assert.match(cash.responses['409'].description, /IDEMPOTENCY_KEY_REUSED/);
+    assert.ok(cash.responses['503']);
+    const cashData = responseSchema(cash, '200').properties.data;
+    assert.ok(!Object.hasOwn(cashData.properties, 'idempotencyKey'));
+    assert.ok(!Object.hasOwn(cashData.properties, 'isReplay'));
     const user = responseSchema(document.paths['/api/v1/auth/register'].post, '201').properties.data;
     assert.ok(user.properties.createAt);
     assert.ok(!user.properties.passwordHash);
