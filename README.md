@@ -30,7 +30,7 @@ Bản gốc [`c347c92`](https://github.com/HUY-TD16/SA_BankAccount/commit/c347c9
 
 | Vấn đề | Chuyện gì xảy ra ở bản cũ? | Hậu quả |
 | --- | --- | --- |
-| **Chuyển khoản giữ khóa quá lâu** | Một lần chuyển tiền gửi tới **9 câu SQL riêng lẻ** cho PostgreSQL trong cùng một transaction. | Đang giữ khóa tài khoản mà vẫn phải đi–về nhiều lượt → người sau đứng chờ lâu hơn, thông lượng thấp. |
+| **Chuyển khoản giữ khóa quá lâu** | Một lần chuyển tiền gửi tới **9 câu SQL riêng lẻ** cho PostgreSQL trong cùng một transaction. | Đang giữ khóa tài khoản mà vẫn phải trao đổi nhiều lượt khiến các giao dịch sau chờ lâu hơn, làm giảm thông lượng. |
 | **Chống gửi trùng chưa kín** | Chuyển khoản trùng khóa không kiểm tra lại nội dung (số tiền, người nhận, ghi chú). Nạp và rút tiền chưa có khóa chống trùng. | Dùng lại khóa cũ với nội dung khác có thể âm thầm trả giao dịch cũ; mất mạng rồi gửi lại lệnh nạp/rút dễ bị cộng/trừ hai lần. |
 | **Không tự thử lại khi DB hủy lệnh an toàn** | Gặp xung đột ghi, deadlock hoặc transaction hết hạn là trả lỗi thẳng cho người dùng. | Trải nghiệm kém dù database chắc chắn chưa ghi gì. |
 | **Không chặn tải trước database** | Tất cả yêu cầu chuyển khoản lao thẳng vào PostgreSQL. | Nhiều người dồn vào cùng một tài khoản sẽ chiếm hết kết nối DB chỉ để ngồi chờ khóa dòng. |
@@ -48,13 +48,13 @@ Bản gốc [`c347c92`](https://github.com/HUY-TD16/SA_BankAccount/commit/c347c9
 | **Pha 1 gốc** (`c347c92`) | **9** | Khóa từng dòng, cập nhật từng số dư, ghi từng bút toán riêng lẻ. |
 | **Bước 02** (`20489c2`) | **7** | Gộp cập nhật 2 số dư và gộp ghi 2 bút toán thành ghi theo lô. |
 | **Bước 06** (`27dd6e7`) | **6** | Gộp 2 lần khóa tài khoản thành 1 câu `ORDER BY id ASC FOR UPDATE`. |
-| **Bản nộp Pha 2** | **4** | Gộp cả 3 bước ghi còn lại vào **1 câu CTE SQL duy nhất**. |
+| **Bản nộp Pha 2** | **4** | Gộp cả 3 bước ghi còn lại vào **1 câu SQL duy nhất (dùng CTE)**. |
 
-- **Vì sao hiệu quả:** giảm hơn một nửa số lượt trao đổi trong lúc đang giữ khóa, giúp các giao dịch tiếp theo được vào sớm hơn nhiều. Mọi thay đổi vẫn nằm chung trong một transaction nên sai ở bất kỳ bước nào đều rollback hết. Có thể bật/tắt bằng `TRANSFER_COMPACT_WRITE=on|off` (mặc định `on`).
+- **Vì sao hiệu quả:** giảm hơn một nửa số lượt trao đổi trong lúc đang giữ khóa, giúp các giao dịch tiếp theo được xử lý sớm hơn. Mọi thay đổi vẫn nằm chung trong một transaction nên nếu có lỗi ở bất kỳ bước nào đều được rollback toàn bộ. Có thể bật/tắt bằng `TRANSFER_COMPACT_WRITE=on|off` (mặc định `on`).
 
 ### 2. Chống gửi trùng chặt hơn & thử lại an toàn khi DB hủy lệnh
 
-- **Chuyển khoản (`POST /transfers`):** khi gặp lại cùng `Idempotency-Key`, hệ thống kiểm tra quyền sở hữu trước rồi so khớp đúng **người nhận, số tiền và nội dung ghi chú**. Giống hệt thì trả lại kết quả cũ (`200 OK`, kể cả khi tài khoản đã đóng sau đó); khác dù chỉ một trường thì chặn lại (`409 IDEMPOTENCY_KEY_REUSED`).
+- **Chuyển khoản (`POST /transfers`):** khi gặp lại cùng `Idempotency-Key`, hệ thống kiểm tra quyền sở hữu trước rồi đối chiếu lại **người nhận, số tiền và nội dung ghi chú**. Giống hệt thì trả lại kết quả cũ (`200 OK`, kể cả khi tài khoản đã đóng sau đó); khác dù chỉ một trường thì từ chối (`409 IDEMPOTENCY_KEY_REUSED`).
 - **Nạp và rút tiền (`POST /accounts/{accountId}/transactions`):** cho phép gửi thêm header `Idempotency-Key` tùy chọn (16–128 ký tự). Lỡ rớt mạng gửi lại cùng khóa và nội dung sẽ không bị cộng/trừ hai lần. Không gửi khóa thì giữ nguyên hành vi cũ.
 - **Tự thử lại có kiểm soát:** chỉ thử lại tối đa **1 lần** (nghỉ ngẫu nhiên 10–40 ms) đối với đúng hai lỗi mà database chứng minh chắc chắn **chưa ghi gì** (xung đột ghi/deadlock `P2034` và `P2028 expired transaction`). Lỗi mạng hoặc timeout không rõ kết quả thì tuyệt đối không thử lại để tránh chuyển tiền hai lần. Hết lượt trả `503 TRANSACTION_BUSY`.
 
@@ -62,23 +62,23 @@ Bản gốc [`c347c92`](https://github.com/HUY-TD16/SA_BankAccount/commit/c347c9
 
 Hãy hình dung **kết nối PostgreSQL** giống số ghế ngồi trong phòng giao dịch (có hạn), còn **hàng đợi** nằm ngoài cửa trong bộ nhớ ứng dụng (không tốn ghế DB):
 
-- **Trước đây (`off`):** 50 người cùng chuyển trên một cặp tài khoản đều lao hết vào chiếm ghế DB, nhưng thực chất chỉ có 1 người giao dịch — những người còn lại ngồi ôm ghế chờ khóa dòng.
-- **Thay đổi (`TRANSFER_ADMISSION=global|account`, mặc định `off`):** chỉ cho tối đa `8` giao dịch chạy trong DB cùng lúc (`TRANSFER_ACTIVE_LIMIT=8`). Người dư đứng chờ ở hàng đợi ngoài cửa (tối đa `128` người, chờ quá `3` giây hoặc đầy hàng thì báo `503 TRANSFER_OVERLOADED` để client gửi lại đúng `Idempotency-Key` cũ). Ai ngắt kết nối khi đang chờ sẽ tự nhường chỗ ngay.
-  - **`global`:** xếp một hàng chung ai đến trước vào trước.
-  - **`account`:** gắn nhãn theo tài khoản nguồn và số tài khoản nhận — người chạm cùng tài khoản phải xếp sau nhau, nhưng **người chuyển trên cặp tài khoản hoàn toàn khác được đi vượt lên chạy ngay**.
-- **Vì sao mặc định vẫn để `off`?** Vì khi 50 client dồn đúng 1 cặp tài khoản, bật `account` giữ PostgreSQL sạch hẳn (0 phiên chờ khóa) nhưng thêm một nhịp bàn giao qua lại giữa app và DB nên thông lượng giảm nhẹ (xem bảng kết quả bên dưới).
+- **Trước đây (`off`):** khi 50 người cùng chuyển trên một cặp tài khoản, tất cả đều mở kết nối vào PostgreSQL, nhưng thực chất chỉ một giao dịch xử lý được — số còn lại chỉ giữ kết nối để chờ khóa dòng.
+- **Thay đổi (`TRANSFER_ADMISSION=global|account`, mặc định `off`):** ứng dụng chỉ cho tối đa `8` giao dịch chạy trong DB cùng lúc (`TRANSFER_ACTIVE_LIMIT=8`). Các yêu cầu vượt quá sẽ tạm xếp hàng trong bộ nhớ ứng dụng (tối đa `128` yêu cầu, chờ quá `3` giây hoặc đầy hàng thì trả `503 TRANSFER_OVERLOADED` để client gửi lại với đúng `Idempotency-Key` cũ). Nếu client ngắt kết nối khi đang chờ, yêu cầu đó sẽ tự rời hàng để nhường chỗ.
+  - **`global`:** xếp một hàng chung, ai đến trước được vào trước.
+  - **`account`:** phân nhóm theo tài khoản nguồn và số tài khoản nhận — các giao dịch chạm cùng tài khoản vẫn giữ đúng thứ tự, còn **giao dịch trên cặp tài khoản độc lập được ưu tiên chạy song song ngay**.
+- **Vì sao mặc định vẫn để `off`?** Khi 50 client dồn vào đúng một cặp tài khoản, bật `account` giúp giảm hẳn tình trạng chờ khóa trong PostgreSQL (từ 8,52 xuống 0 phiên), nhưng lại phát sinh thêm một bước điều phối ở ứng dụng nên thông lượng giảm nhẹ (xem bảng kết quả bên dưới). Do đó nhóm giữ `off` làm mặc định để tối đa thông lượng và cung cấp cờ bật khi cần ưu tiên bảo vệ connection pool.
 
 ### 4. Đọc lịch sử theo dấu trang (`cursor`) thay vì đếm bỏ từ đầu
 
-- **Trước đây (`OFFSET` + `COUNT`):** muốn xem trang 12.000, mỗi lần database lại phải lật từ trang 1 đếm bỏ 240.000 dòng rồi mới lấy 20 dòng — lại còn đếm thêm tổng số dòng của cả lịch sử. Nếu đúng lúc đó có giao dịch mới chèn lên đầu, sang trang sau còn dễ bị lặp dòng.
-- **Thay đổi (`GET /api/v1/accounts/{accountId}/transactions/feed`):** giống như **kẹp một chiếc đánh dấu trang (`nextCursor`)** vào dòng cuối vừa đọc; lần sau database nhảy thẳng bằng chỉ mục tới ngay sau dòng đó lấy 21 dòng (dư 1 dòng chỉ để biết còn trang sau hay không, khỏi phải chạy `COUNT(*)`).
-- **Giữ độ chính xác thời gian:** mốc thời gian của dấu trang được tra trực tiếp trong PostgreSQL để không bị làm tròn mất phần microsecond khi đi qua JavaScript `Date`. Đồng thời kiểm tra dấu trang có đúng tài khoản và bộ lọc hiện tại không; API cũ vẫn giữ nguyên cho client cũ.
+- **Trước đây (`OFFSET` + `COUNT`):** muốn xem trang 12.000, mỗi lần database phải duyệt qua rồi bỏ 240.000 dòng đầu mới lấy được 20 dòng, đồng thời đếm lại tổng số giao dịch. Nếu có giao dịch mới chèn lên đầu giữa hai lần xem, sang trang sau còn dễ bị lặp dòng.
+- **Thay đổi (`GET /api/v1/accounts/{accountId}/transactions/feed`):** giống như **kẹp một chiếc đánh dấu trang (`nextCursor`)** vào dòng cuối vừa đọc; lần sau database tìm thẳng bằng chỉ mục tới ngay sau dòng đó để lấy 21 dòng (dư 1 dòng chỉ để biết còn trang sau hay không, không cần chạy `COUNT(*)`).
+- **Giữ độ chính xác thời gian:** mốc thời gian của dấu trang được tra trực tiếp trong PostgreSQL để không bị làm tròn mất phần microsecond khi đi qua JavaScript `Date`. Ứng dụng cũng kiểm tra dấu trang có thuộc đúng tài khoản và bộ lọc hiện tại hay không; API cũ vẫn được giữ nguyên để tương thích ngược.
 
-### 5. Đo lường công bằng, đối soát tiền & CI tự động
+### 5. Đo lường công bằng, kiểm tra toàn vẹn & CI tự động
 
-- **Đo đúng & công bằng:** dựng bản cũ và bản mới trên cùng một máy với cùng thư viện và Node.js, làm nóng máy trước khi đo, tạo dữ liệu mới cho mỗi lượt và đảo thứ tự chạy giữa các vòng. Số liệu chính chỉ tính giao dịch thành công (HTTP 201) để lỗi trả nhanh không làm số liệu đẹp giả tạo.
-- **Nhanh nhưng không được sai tiền:** sau **mỗi lượt đo chuyển khoản**, script tự kiểm tra mọi giao dịch đã báo thành công đều có trong DB, mỗi lệnh có đủ 2 bút toán trừ/cộng, và **cả 20/20 số dư khớp sổ cái tuyệt đối**.
-- **Tự động kiểm tra trên GitHub Actions:** mỗi lần push đều tự chạy migration, kiểm tra lệch schema, build, unit/integration/HTTP E2E, kiểm tra Swagger, chạy thử benchmark đối soát, quét lỗ hổng thư viện runtime và chạy smoke test Docker image.
+- **Đo đúng & công bằng:** bản cũ và bản mới chạy trên cùng một máy với cùng bộ thư viện và Node.js, có làm nóng máy trước khi đo, tạo dữ liệu mới cho mỗi lượt và đảo thứ tự chạy giữa các vòng. Số liệu chính chỉ tính giao dịch thành công (HTTP 201), tránh trường hợp phản hồi lỗi nhanh khiến kết quả trông tốt hơn thực tế.
+- **Nhanh nhưng vẫn đảm bảo đúng dữ liệu:** sau **mỗi lượt đo chuyển khoản**, script tự kiểm tra mọi giao dịch đã báo thành công đều có trong DB, mỗi lệnh có đủ 2 bút toán trừ/cộng, và **cả 20/20 số dư khớp sổ cái tuyệt đối**.
+- **Tự động kiểm tra trên GitHub Actions:** mỗi lần push đều tự chạy migration, kiểm tra đồng bộ schema, build, unit/integration/HTTP E2E, kiểm tra Swagger, chạy thử benchmark đối soát, quét lỗ hổng thư viện runtime và chạy smoke test Docker image.
 
 ## Kết quả cải tiến
 
@@ -106,15 +106,7 @@ Chạy trên cùng phiên Kaggle CPU với cùng Node.js, PostgreSQL, bộ phụ
 | Độ trễ p99 | 612,36 ms | **23,08 ms** (**−96,23%**) |
 | Thông lượng thành công | 11,35 req/giây | **472,53 req/giây** (**gấp ~41,6 lần**) |
 
-Để tách riêng tác động của `OFFSET` và `COUNT(*)`, `EXPLAIN (ANALYZE, BUFFERS)` của hai câu truy vấn **không chứa `COUNT(*)`** trong cùng phiên đo cho thấy:
-
-| Chỉ số thuần SQL *(không `COUNT(*)`)* | `OFFSET 240000 LIMIT 20` | `Cursor LIMIT 21` |
-| :--- | ---: | ---: |
-| Số dòng phải duyệt | 240.020 dòng | **21 dòng** *(+1 dòng tìm cursor)* |
-| Số trang 8 KiB chạm tới *(đều nằm trong RAM)* | 10.222 trang (~80 MiB) | **9 trang** nhánh chính + **4 trang** tìm cursor *(≤ ~104 KiB)* |
-| Thời gian thực thi thuần SQL | 64,711 ms | **0,091 ms** |
-
-*Lưu ý minh bạch:* phép đo HTTP bắt đầu khi đã có sẵn cursor (phù hợp thao tác cuộn xem tiếp, không tính việc nhảy từ trang 1 tới trang 12.000); số HTTP phản ánh lợi ích gộp của việc bỏ cả `OFFSET` lẫn `COUNT(*)`, còn bảng `EXPLAIN` bên trên so thuần hai truy vấn không có `COUNT(*)`.
+*Ghi chú: phép đo này đánh giá kịch bản cuộn xem tiếp khi đã có sẵn `cursor`; endpoint `OFFSET` cũ đồng thời trả thêm tổng số giao dịch.*
 
 ### 3. Kiểm chứng mã nộp & CI
 
